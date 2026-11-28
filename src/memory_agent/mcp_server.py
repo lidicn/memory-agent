@@ -3099,7 +3099,12 @@ def _build_server():
                 return {"ok": False, "error": f"{key} 取数失败: {exc}"}
 
         behavior_f, presence_f, cov_f = await asyncio.gather(
-            _safe(asyncio.to_thread(rt.store.list_behavior_states, since_states, 200), "behavior"),
+            # ⛔ 位置传参：`list_behavior_states(self, member, room, since, limit)` 的首位是
+            # member、次位是 room。写成 `to_thread(fn, since_iso, 200)` 会把时间窗当成员名、
+            # 把 200 当房间名 ⇒ SQL `WHERE member=<iso> AND room=200` 恒 0 行（2026-11-28 实测：
+            # 反控 0 行／正控 3 行），behavior_state 源因此恒 `unknown` 而 ok:true——静默假读数。
+            _safe(asyncio.to_thread(rt.store.list_behavior_states,
+                                    since=since_states, limit=200), "behavior"),
             _safe(asyncio.to_thread(rt.store.recent_presence, since_presence, room or None, 200), "presence"),
             _safe(get_data_coverage(), "coverage"),
         )
@@ -3256,7 +3261,11 @@ def _build_server():
         since = (now - _dt.timedelta(days=days)).isoformat(timespec="seconds")
         obs_days = 0
         try:
-            states = await asyncio.to_thread(rt.store.list_behavior_states, since, 3000)
+            # 同上：⛔ 位置传参（首位 member、次位 room）——写成 `(since, 3000)` 会让
+            # observed_days 恒 0 ⇒ `sufficient`/`insufficient_data` 恒「不够」，把「样本不足」
+            # 这个判据变成恒真（2026-11-28 实测反控 0 行／正控 3 行）。
+            states = await asyncio.to_thread(rt.store.list_behavior_states,
+                                             since=since, limit=3000)
             if isinstance(states, list):
                 obs_days = len({str(s.get("ts") or "")[:10] for s in states
                                 if (not target or (s.get("member") or "") == target)})

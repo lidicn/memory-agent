@@ -302,3 +302,125 @@ class _FakeIdentity:
     def resolve(self, ref):
         eids = self._mapping.get(ref) or []
         return (list(eids), None) if eids else ([], "unresolved")
+
+
+# ── 跨候选合并的时区轴归一（AF 联调 2026-11-28：xbox_daily_usage 稳定 INTERNAL）──
+# 崩点：`_merge_attr_usage` 里 `wend = fromisoformat(end_iso)` 是 **aware**
+# （`resolve_range` 明确返回带时区后缀），而 `_usage_by_attr` 的 timeline 段由脱掉
+# tzinfo 的本地窗口算出 ⇒ **naive**；`e >= wend` 抛
+# 「can't compare offset-naive and offset-aware datetimes」。
+# 修法：把两侧统一到「窗口所在时区的 naive 本地墙钟」，⛔ 在比较处 try/except 吞掉。
+
+from memory_agent import templates as _tpl_mod  # noqa: E402
+
+_AWARE_END = "2026-11-28T23:59:00+08:00"
+
+
+def _seg(start, end):
+    return {"start": start, "end": end}
+
+
+def test_merge_attr_usage_aware_end_with_naive_segments():
+    """aware end_iso ＋ naive 段（线上真实形状）⛔ 抛 TypeError。"""
+    a = {"timeline": [_seg("2026-11-28T09:00:00", "2026-11-28T10:00:00")]}
+    b = {"timeline": [_seg("2026-11-28T10:30:00", "2026-11-28T23:59:00")]}
+    out = _tpl_mod._merge_attr_usage(a, b, _AWARE_END)
+    assert out["total_on_seconds"] == 52140.0
+    assert out["sessions"] == 2
+    assert out["timeline"][-1]["still_on"] is True
+    assert out["timeline"][0]["still_on"] is False
+
+
+def test_merge_attr_usage_naive_end_with_naive_segments():
+    """naive end_iso ＋ naive 段：原有路径行为不变（不因修时区而放宽）。"""
+    a = {"timeline": [_seg("2026-11-28T09:00:00", "2026-11-28T12:00:00")]}
+    b = {"timeline": [_seg("2026-11-28T11:00:00", "2026-11-28T13:00:00")]}
+    out = _tpl_mod._merge_attr_usage(a, b, "2026-11-28T23:59:00")
+    assert out["total_on_seconds"] == 4 * 3600.0  # 11:00-12:00 重叠只算一次
+    assert out["sessions"] == 1
+    assert out["timeline"][0]["still_on"] is False
+
+
+def test_merge_attr_usage_aware_z_segments_normalized_into_window_tz():
+    """段带 Z（UTC aware）时必须先转到窗口时区再比，⛔ 直接脱 tzinfo（会错 8 小时）。"""
+    # 02:00Z = 10:00+08，与 b 的本地 10:00-11:00 完全重合 ⇒ 合并成 1 段
+    a = {"timeline": [_seg("2026-11-28T02:00:00Z", "2026-11-28T03:00:00Z")]}
+    b = {"timeline": [_seg("2026-11-28T10:00:00", "2026-11-28T11:00:00")]}
+    out = _tpl_mod._merge_attr_usage(a, b, _AWARE_END)
+    assert out["sessions"] == 1, "Z 段未归一到本地墙钟 ⇒ 误判成两段不重叠"
+    assert out["total_on_seconds"] == 3600.0
+
+
+def test_merge_attr_usage_still_on_only_when_segment_reaches_window_end():
+    """still_on 语义：末段 end ≥ 窗口 end 才 True，且⛔ 被时区偏移污染。"""
+    a = {"timeline": [_seg("2026-11-28T20:00:00", "2026-11-28T22:00:00")]}
+    b = {"timeline": [_seg("2026-11-28T22:30:00", "2026-11-28T23:00:00")]}
+    out = _tpl_mod._merge_attr_usage(a, b, _AWARE_END)
+    assert all(s["still_on"] is False for s in out["timeline"])
+    # 窗口 end 早于末段 end 时同样 True（跨窗口边界，⛔ 因 aware/naive 误判成 False）
+    out2 = _tpl_mod._merge_attr_usage(a, b, "2026-11-28T22:00:00+08:00")
+    assert out2["timeline"][0]["still_on"] is True
+
+
+class _SegInsights(_FakeInsights):
+    """resolve_range 返 aware ISO（与线上同形）＋ timeline 是 start/end 段。"""
+
+    def resolve_range(self, days=7, start="", end=""):
+        return "2026-11-28T00:00:00+08:00", _AWARE_END, {
+            "start": "2026-11-28T00:00:00+08:00",
+            "end": _AWARE_END,
+            "days": 1,
+            "timezone": "UTC+8",
+            "label": "2026-11-28 00:00 ~ 23:59",
+        }
+
+    def _usage_by_attr(self, entity_id, attribute, value, pattern, start_iso, end_iso,
+                       debounce=60, include_timeline=True, time_range=""):
+        segs = {
+            "media_player.tv_main": [_seg("2026-11-28T09:00:00", "2026-11-28T10:00:00")],
+            "media_player.tv_play": [_seg("2026-11-28T10:30:00", "2026-11-28T23:59:00")],
+        }.get(entity_id, [])
+        return {"entity_id": entity_id, "attribute": attribute, "value": value,
+                "timeline": segs, "total_on_human": "0秒", "sessions": 0}
+
+
+class _SegStore:
+    def entity_last_seen(self, eids):
+        return {e: "2026-11-28T23:59:00" for e in eids}
+
+
+def _seg_rt(tpl):
+    rt = _FakeRT(tpl)
+    rt.insights = _SegInsights()
+    rt.store = _SegStore()
+    rt.identity = _FakeIdentity(
+        {"lidicn的电视电视": ["media_player.tv_main", "media_player.tv_play"]}
+    )
+    return rt
+
+
+def test_run_template_xbox_two_candidates_merges_without_internal():
+    """端到端：xbox_daily_usage(days=1) 真跑 ok:true 且 summary 带实值（AF 复现的 INTERNAL）。"""
+    from memory_agent.templates import BUILTIN_INSIGHTS
+
+    tpl = next(t for t in BUILTIN_INSIGHTS if t.id == "xbox_daily_usage")
+    out = run_template(_seg_rt(tpl), "xbox_daily_usage", days=1)
+    assert out["ok"] is True
+    ent = out["entities"][0]
+    assert ent["result"]["total_on_seconds"] == 52140.0
+    assert ent["resolved"] == ["media_player.tv_main", "media_player.tv_play"]
+    # summary 里的 {total_human} 必须是实值，⛔ "0秒" / ⛔ 空
+    assert "14小时29分" in out["summary_text"], out["summary_text"]
+    assert "累计游戏约 0秒" not in out["summary_text"]
+
+
+def test_run_template_xbox_single_candidate_still_not_crashing():
+    """单候选（解析不出第二枚）时⛔ 进合并分支，结果照旧可用（不因修合并而改路径）。"""
+    from memory_agent.templates import BUILTIN_INSIGHTS
+
+    tpl = next(t for t in BUILTIN_INSIGHTS if t.id == "xbox_daily_usage")
+    rt = _seg_rt(tpl)
+    rt.identity = _FakeIdentity({"lidicn的电视电视": ["media_player.tv_main"]})
+    out = run_template(rt, "xbox_daily_usage", days=1)
+    assert out["ok"] is True
+    assert out["entities"][0]["resolved"] == ["media_player.tv_main"]

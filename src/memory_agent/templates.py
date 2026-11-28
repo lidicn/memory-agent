@@ -530,13 +530,29 @@ def _merge_attr_usage(a: dict, b: dict, end_iso: str) -> dict:
         wend = datetime.fromisoformat(end_iso)
     except Exception:
         wend = None
+    # 时区轴归一（AF 联调 2026-11-28 实测：xbox_daily_usage 稳定 INTERNAL
+    # 「can't compare offset-naive and offset-aware datetimes」）：`end_iso` 由
+    # `resolve_range` 返回**带时区后缀**（aware），而 `_usage_by_attr` 的 timeline 段是
+    # 由脱离 tzinfo 的本地窗口算出来的**naive 本地墙钟**。两者必须在同一轴上比较，
+    # 统一到「窗口所在时区的 naive 本地墙钟」：naive 段已经是这个轴，不动；aware 段先
+    # 转到窗口时区再脱 tzinfo。⛔ 在比较处 try/except 吞掉——那会把时区错静默成
+    # still_on=False 的错读数。
+    _wtz = wend.tzinfo if wend is not None else None
+    wend = wend.replace(tzinfo=None) if wend is not None else None
+
+    def _naive(dt: datetime) -> datetime:
+        if dt.tzinfo is None:
+            return dt
+        if _wtz is None:
+            return dt.replace(tzinfo=None)
+        return dt.astimezone(_wtz).replace(tzinfo=None)
 
     def _ivs(r):
         out = []
         for seg in (r or {}).get("timeline", []) or []:
             try:
-                s = datetime.fromisoformat(seg["start"].replace("Z", "+00:00"))
-                e = datetime.fromisoformat(seg["end"].replace("Z", "+00:00"))
+                s = _naive(datetime.fromisoformat(seg["start"].replace("Z", "+00:00")))
+                e = _naive(datetime.fromisoformat(seg["end"].replace("Z", "+00:00")))
             except Exception:
                 continue
             if e > s:
