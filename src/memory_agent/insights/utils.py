@@ -542,14 +542,16 @@ def _id_token_hit(low: str, token: str) -> bool:
     tok = (token or "").strip("._-").lower()
     if not tok:
         return False
+    domain = low.split(".", 1)[0] if "." in low else ""
     tail = low.split(".", 1)[-1] if "." in low else low
     segs = re.split(r"[^a-z0-9]+", tail)
-    if token.endswith("."):               # 域级 token：light. / cover. / climate.
-        return low.split(".", 1)[0] == tok
+    if token.endswith("."):               # 域级 token：light. / cover. / climate. / switch.
+        return domain == tok
     if token.startswith("."):             # 尾缀标记：.tv —— 按整段判
         return tok in segs
-    if "." in token:                      # 形如 media_player（域本身）
-        return low.split(".", 1)[0] == tok
+    if tok == domain:                     # 域本身作 token：media_player（**不含点**，
+        #                                    2026-11-29 回归：漏了这档 ⇒ media 标签全灭）
+        return True
     return tok in segs
 
 

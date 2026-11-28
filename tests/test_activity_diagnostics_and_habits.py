@@ -177,6 +177,9 @@ def test_tags_of_does_not_substring_match_inside_words():
     assert "door" in tags_of("binary_sensor.door_contact_1", "")
     assert "presence" in tags_of("binary_sensor.motion_1", "")
     assert "media" in tags_of("media_player.tv_main", "")
+    # 2026-11-29 回归：`media_player` 不含点，被整段匹配漏掉 ⇒ media 标签全灭。
+    # 现网电视实体就是这种形状（域 media_player + 下划线尾巴）。
+    assert "media" in tags_of("media_player.xiaomi_rmh1_6103_play_control", "")
     assert "light" in tags_of("light.ceiling_1", "")
     assert "cover" in tags_of("cover.curtain_1", "")
     assert "climate" in tags_of("climate.ac_living", "")
