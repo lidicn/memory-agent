@@ -56,8 +56,8 @@ def test_to_thread_list_behavior_states_never_half_positional():
             kwargs = {k.arg for k in node.keywords if k.arg}
             rel = os.path.relpath(path, _SRC_DIR)
             if len(node.args) == 1:
-                # 全关键字（`since=`／`limit=`／`limit=` 单用都算）：没有位置参数可错位
-                assert kwargs <= {"member", "room", "since", "limit"}, (
+                # 全关键字（`since=`／`limit=`／`lock_timeout=` 都算）：没有位置参数可错位
+                assert kwargs <= {"member", "room", "since", "limit", "lock_timeout"}, (
                     f"{rel}:{node.lineno} 未知关键字 {kwargs}")
             elif len(node.args) != 5:  # 1 个函数 + 4 个签名参数＝按签名顺序给满，允许
                 offenders.append(
@@ -77,7 +77,7 @@ def test_store_list_behavior_states_signature_order_is_documented_trap():
 
     params = list(Store.list_behavior_states.__code__.co_varnames[
         :Store.list_behavior_states.__code__.co_argcount])
-    assert params == ["self", "member", "room", "since", "limit"], params
+    assert params == ["self", "member", "room", "since", "limit", "lock_timeout"], params
 
 
 @pytest.fixture()

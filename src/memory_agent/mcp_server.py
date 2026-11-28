@@ -792,6 +792,231 @@ def _rule_lifecycle(rt):
     return get_rule_lifecycle(rt.store, get_rule_engine(rt.store, rt.alert_dispatcher))
 
 
+# ── AF 联动读门面的取数预算（测2 判读 2026-11-29）────────────────────────────
+# 现网读数：`get_automation_context` 单次最坏 12470ms（MCP-SLOW），被打穿的是 AF 的 10s
+# 传输窗；常态 1.2–1.4s，尾部来自「等业务锁」与「同一份 5000 条事件被取两遍」。
+# 因此本门面按两阶段给预算，最坏 3+3=6s，留 4s 余量给 MCP 封装/序列化：
+#   阶段一（并发）：behavior_state / presence / coverage / events_snapshot ≤ CTX_BUDGET_FETCH_SECONDS
+#   阶段二（并发）：prediction / intent（共用同一份快照，纯 CPU）        ≤ CTX_BUDGET_COMPUTE_SECONDS
+# `CTX_READ_LOCK_TIMEOUT` 必须**小于**阶段一预算：让 store 层先抛 `StoreBusy`（可归因），
+# 而不是撞到 `wait_for`（只能说「超时」）。⛔ 任何一路超时都不许静默返空值。
+CTX_BUDGET_FETCH_SECONDS = 3.0
+CTX_BUDGET_COMPUTE_SECONDS = 3.0
+CTX_READ_LOCK_TIMEOUT = 2.5
+
+
+def _degrade(key: str, code: str, message: str) -> dict:
+    return {"source": key, "code": code, "message": message}
+
+
+async def budget_call(coro, key: str, budget: float):
+    """把一次取数压进预算：返回 ``(结果, 降级信息|None, 耗时ms)``。
+
+    超时/异常 ⇒ 降级信息（该源对调用方表现为 `ok:false`＋点名原因），⛔ 静默空值、
+    ⛔ 拖死整个工具。注意 `asyncio.wait_for` 只保证**调用方**按时返回：`to_thread` 的
+    线程无法被真正取消，超时线程会自己跑完、结果被丢弃；所以要「不卡线程」还得靠
+    store 读路径的 `lock_timeout`（`_lock_read`）。
+    """
+    t0 = time.perf_counter()
+    try:
+        value = await asyncio.wait_for(coro, timeout=float(budget))
+        return value, None, (time.perf_counter() - t0) * 1000.0
+    except asyncio.TimeoutError:
+        return None, _degrade(key, "UPSTREAM_TIMEOUT",
+                              f"{key} 取数超时：超过 {float(budget):g}s 预算，已降级"
+                              "（⛔ 视为无数据）"), (time.perf_counter() - t0) * 1000.0
+    except Exception as exc:  # noqa: BLE001 - 单源失败不拖垮整体
+        return None, _degrade(key, "UPSTREAM_UNAVAILABLE",
+                              f"{key} 取数失败: {exc}"), (time.perf_counter() - t0) * 1000.0
+
+
+def _skipped(key: str, message: str):
+    async def _c():
+        return None, _degrade(key, "SKIPPED", message), 0.0
+    return _c()
+
+
+def predict_from_events(events, person: str, tz_offset_hours: float,
+                        weekday: int = -1) -> dict:
+    """从**已取好的**事件快照算预测载荷（纯 CPU，⛔ 再扫库）。
+
+    工具 `get_behavior_prediction` 与联动门面共用本函数，避免两处各写一份口径。
+    """
+    from .behavior_predictor import predict_arrival_time, predict_daily_routine
+
+    wd = None if weekday is None or weekday < 0 else weekday
+    arrival = predict_arrival_time(events, person, weekday=wd,
+                                   tz_offset_hours=tz_offset_hours)
+    routine = predict_daily_routine(events, person, tz_offset_hours=tz_offset_hours)
+    if not arrival and isinstance(routine, dict) and int(routine.get("data_days") or 0) == 0:
+        return {"ok": False,
+                "error": {"code": "DATA_INSUFFICIENT",
+                          "message": "该成员在行为事件库中无出现记录"
+                                     "（请核对成员名，或用 list_members 取真实成员名）"},
+                "person": person, "weekday": wd, "data_days": 0}
+    return {"ok": True, "person": person, "weekday": wd,
+            "arrival_prediction": arrival, "daily_routine": routine}
+
+
+def intent_from_events(events, person: str = "", limit: int = 3,
+                       window_min=None) -> dict:
+    """从**已取好的**事件快照推断意图（纯 CPU，⛔ 再扫库）；空转必须带归因。"""
+    from .intent_inference import (
+        diagnose_intent_windows,
+        get_intent_suggestions,
+        infer_intent_sequence,
+    )
+
+    p = (person or "").strip() or None
+    intents = infer_intent_sequence(events, person=p,
+                                    max_intents=max(1, min(limit, 5)),
+                                    window_min=window_min)
+    for intent in intents:
+        intent["suggestions"] = get_intent_suggestions(intent)
+    outcome: dict = {"ok": True, "intents": intents, "count": len(intents)}
+    if not intents:
+        diag = diagnose_intent_windows(
+            events, person=p,
+            windows=(window_min,) if window_min is not None else (5, 15, 30),
+        )
+        outcome["reason"] = diag["reason"]
+        outcome["as_of"] = diag["as_of"]
+        outcome["diagnostics"] = diag
+    return outcome
+
+
+async def build_automation_context(rt, room: str = "", member_id: str = "",
+                                   window_minutes: int = 30) -> dict:
+    """AF 联动读门面（契约 2.1）的实现体：一次取齐五路，逐源预算、逐源留痕。
+
+    放在模块级（不埋在 `_build_server` 闭包里）是为了可测：预算/降级/共享快照的判据
+    必须能在没有 MCP SDK 的环境里跑（本机与 CI 都要）。
+    """
+    import datetime as _dt
+
+    tz = float(getattr(rt.config, "tz_offset_hours", 8) or 8)
+    _tz = _dt.timezone(_dt.timedelta(hours=tz))
+    now = _dt.datetime.now(_tz)
+    as_of = now.isoformat(timespec="seconds")
+    since_presence = (now - _dt.timedelta(hours=24)).isoformat(timespec="seconds")
+    since_states = (now - _dt.timedelta(hours=2)).isoformat(timespec="seconds")
+
+    person = ""
+    if member_id:
+        member, member_err, _member_ms = await budget_call(
+            asyncio.to_thread(rt.store.get_member, member_id),
+            "member", CTX_BUDGET_FETCH_SECONDS)
+        if isinstance(member, dict):
+            person = member.get("name") or ""
+
+    # 阶段一：四路并发（快照也在这里取，⛔ 只为 prediction/intent 再取一遍）
+    fetch = await asyncio.gather(
+        budget_call(asyncio.to_thread(rt.store.list_behavior_states,
+                                      since=since_states, limit=200,
+                                      lock_timeout=CTX_READ_LOCK_TIMEOUT),
+                    "behavior_state", CTX_BUDGET_FETCH_SECONDS),
+        budget_call(asyncio.to_thread(rt.store.recent_presence, since_presence,
+                                      room or None, 200,
+                                      lock_timeout=CTX_READ_LOCK_TIMEOUT),
+                    "presence", CTX_BUDGET_FETCH_SECONDS),
+        budget_call(asyncio.to_thread(rt.insights.data_coverage, 7),
+                    "coverage", CTX_BUDGET_FETCH_SECONDS),
+        budget_call(asyncio.to_thread(rt.store.list_behavior_events, limit=5000,
+                                      lock_timeout=CTX_READ_LOCK_TIMEOUT),
+                    "events_snapshot", CTX_BUDGET_FETCH_SECONDS),
+    )
+    (behavior_f, b_err, b_ms), (presence_f, p_err, p_ms), \
+        (cov_f, c_err, c_ms), (events, e_err, e_ms) = fetch
+    events = events if isinstance(events, list) else []
+
+    # 阶段二：prediction / intent 并发，共用同一份快照
+    if events:
+        pred_coro = (budget_call(asyncio.to_thread(predict_from_events, events, person, tz, -1),
+                                 "prediction", CTX_BUDGET_COMPUTE_SECONDS)
+                     if person else _skipped("prediction", "无目标成员（member_id 未给或查不到），未计算"))
+        intent_coro = budget_call(
+            asyncio.to_thread(intent_from_events, events, person, 3, None),
+            "intent", CTX_BUDGET_COMPUTE_SECONDS)
+    else:
+        why = "无行为事件快照（取数失败/超时），未计算"
+        pred_coro = _skipped("prediction", why)
+        intent_coro = _skipped("intent", why)
+    (pr, pr_err, pr_ms), (it, it_err, it_ms) = await asyncio.gather(pred_coro, intent_coro)
+
+    behavior_state = {"state": "unknown", "confidence": None, "since": None, "source_ok": False}
+    if isinstance(behavior_f, list) and behavior_f:
+        latest = max(behavior_f, key=lambda s: str(s.get("ts") or ""))
+        behavior_state = {
+            "state": latest.get("activity") or latest.get("state") or "unknown",
+            "confidence": latest.get("confidence"),
+            "since": latest.get("ts"),
+            "room": latest.get("room"),
+            "source_ok": True,
+        }
+    if b_err:
+        behavior_state["degraded"] = b_err
+
+    in_home, last_change = [], None
+    if isinstance(presence_f, list):
+        for p in presence_f:
+            if p.get("name"):
+                in_home.append({"name": p.get("name"), "via": p.get("via"),
+                                "confidence": p.get("confidence"), "room": p.get("room"),
+                                "last_seen": p.get("last_seen")})
+        if in_home:
+            last_change = in_home[0].get("last_seen")
+
+    prediction: dict = {"available": False}
+    if isinstance(pr, dict) and pr.get("ok"):
+        prediction = {"available": True, **{k: v for k, v in pr.items() if k != "ok"}}
+    elif pr_err:
+        prediction = {"available": False, "note": pr_err["message"], "degraded": pr_err}
+    elif isinstance(pr, dict):
+        err = pr.get("error")
+        prediction = {"available": False,
+                      "note": err.get("message") if isinstance(err, dict) else str(err or ""),
+                      "code": err.get("code") if isinstance(err, dict) else None}
+
+    intent = it if isinstance(it, dict) else {"ok": False}
+    if not intent.get("ok"):
+        note = it_err["message"] if it_err else "意图取数失败"
+        intent = {"available": False, "note": note}
+        if it_err:
+            intent["degraded"] = it_err
+
+    cov_ok = isinstance(cov_f, dict) and cov_f.get("ok") is not False
+    sufficient = bool(cov_ok) and bool(in_home is not None)
+    timings = {
+        "behavior_state": round(b_ms, 1),
+        "presence": round(p_ms, 1),
+        "coverage": round(c_ms, 1),
+        "events_snapshot": round(e_ms, 1),
+        "prediction": round(pr_ms, 1),
+        "intent": round(it_ms, 1),
+    }
+    degraded = [x for x in (member_err if member_id else None, b_err, p_err, c_err,
+                            e_err, pr_err, it_err) if x]
+    result = {
+        "ok": True,
+        "as_of": as_of,
+        "stale_after_s": 120,
+        "behavior_state": behavior_state,
+        "presence": {"in_home": in_home, "last_change": last_change,
+                     "source_ok": isinstance(presence_f, list)},
+        "prediction": prediction,
+        "intent": intent,
+        "data_quality": {"coverage": cov_f if isinstance(cov_f, dict) else {},
+                         "sufficient": sufficient, "stale_after_s": 120},
+        "timings_ms": timings,
+        "partial": bool(degraded),
+    }
+    if degraded:
+        result["degraded"] = degraded
+    if not sufficient:
+        result["code"] = "DATA_INSUFFICIENT"
+    return result
+
+
 def _build_server():
     if not MCP_AVAILABLE:
         return None
@@ -2452,11 +2677,7 @@ def _build_server():
             weekday: 0=周一, 6=周日。-1=用所有日期统计（默认）。
         """
         rt = get_runtime()
-        from .behavior_predictor import (
-            predict_daily_routine,
-            predict_arrival_time,
-            validate_prediction_person,
-        )
+        from .behavior_predictor import validate_prediction_person
 
         # C2（AF 联调实测 2026-11-17）：`person` 空值/'all'/'*' 一律显式拒绝——
         # 改前它们会被统计层当成人名，谁都匹配不上，回 `ok:true + data_days=0 + 全 null`，
@@ -2486,33 +2707,8 @@ def _build_server():
                 "person": person,
             }
 
-        wd = None if weekday < 0 else weekday
-        arrival = predict_arrival_time(events, person, weekday=wd,
-                                       tz_offset_hours=rt.config.tz_offset_hours)
-        routine = predict_daily_routine(events, person,
-                                        tz_offset_hours=rt.config.tz_offset_hours)
-
-        # 空数据显式化：该人在整库没有任何出现日 ⇒ DATA_INSUFFICIENT；
-        # 而"有数据但单周几样本不足"仍如实回 null（见 test_vma_task64 的反例锁）。
-        if not arrival and isinstance(routine, dict) and int(routine.get("data_days") or 0) == 0:
-            return {
-                "ok": False,
-                "error": {
-                    "code": "DATA_INSUFFICIENT",
-                    "message": "该成员在行为事件库中无出现记录（请核对成员名，或用 list_members 取真实成员名）",
-                },
-                "person": person,
-                "weekday": wd,
-                "data_days": 0,
-            }
-
-        return {
-            "ok": True,
-            "person": person,
-            "weekday": wd,
-            "arrival_prediction": arrival,
-            "daily_routine": routine,
-        }
+        # 计算走模块级纯函数（与联动门面共用，⛔ 两处各写一份口径）
+        return predict_from_events(events, person, rt.config.tz_offset_hours, weekday)
 
     @mcp.tool()
     async def infer_behavior_intent(
@@ -2540,32 +2736,8 @@ def _build_server():
                 },
             }
 
-        from .intent_inference import (
-            diagnose_intent_windows,
-            get_intent_suggestions,
-            infer_intent_sequence,
-        )
-
-        p = (person or "").strip() or None
-        intents = infer_intent_sequence(
-            events, person=p, max_intents=max(1, min(limit, 5)), window_min=window_min
-        )
-        for intent in intents:
-            intent["suggestions"] = get_intent_suggestions(intent)
-
-        outcome: dict = {"ok": True, "intents": intents, "count": len(intents)}
-        if not intents:
-            # C3（2026-11-17 AF 联调实测）：六档窗口全零时，"无事件/只此人无事件/
-            # 窗口内无事件/事件太少/有事件但规则无命中"五种状态此前长得一样。
-            # 空转必须带归因，调用方才知道该换时段再测还是该修规则面。
-            diag = diagnose_intent_windows(
-                events, person=p,
-                windows=(window_min,) if window_min is not None else (5, 15, 30),
-            )
-            outcome["reason"] = diag["reason"]
-            outcome["as_of"] = diag["as_of"]
-            outcome["diagnostics"] = diag
-        return outcome
+        # 匹配与空转归因走模块级纯函数（与联动门面共用同一份口径）
+        return intent_from_events(events, person, limit, window_min)
 
     @mcp.tool()
     async def execute_intent_actions(
@@ -3077,82 +3249,14 @@ def _build_server():
         - intent：最近行为意图（按置信度排序）。
         - data_quality：数据覆盖诊断；不足时 sufficient=false 且返回 code=DATA_INSUFFICIENT 的事实
           （⛔ 抛错），由调用方降级/跳过。返回均带 as_of 与 stale_after_s（超阈值 ⛔ 采信）。
+
+        预算与降级（2026-11-29 测2 判读）：两阶段各 3s（最坏 6s，AF 10s 窗内），
+        单源超时/失败 ⇒ 该源 `ok:false`＋点名原因、其余照常返回，并回 `timings_ms`
+        与 `degraded`（⛔ 静默空值、⛔ 无限等锁把整体拖死）。实现体在
+        `build_automation_context`（模块级，可测）。
         """
         rt = get_runtime()
-        import datetime as _dt
-        _tz = _dt.timezone(_dt.timedelta(hours=float(getattr(rt.config, "tz_offset_hours", 8) or 8)))
-        now = _dt.datetime.now(_tz)
-        as_of = now.isoformat(timespec="seconds")
-        since_presence = (now - _dt.timedelta(hours=24)).isoformat(timespec="seconds")
-        since_states = (now - _dt.timedelta(hours=2)).isoformat(timespec="seconds")
-
-        person = ""
-        if member_id:
-            m = await asyncio.to_thread(rt.store.get_member, member_id)
-            if m:
-                person = m.get("name") or ""
-
-        async def _safe(coro, key):
-            try:
-                return await coro
-            except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "error": f"{key} 取数失败: {exc}"}
-
-        behavior_f, presence_f, cov_f = await asyncio.gather(
-            # ⛔ 位置传参：`list_behavior_states(self, member, room, since, limit)` 的首位是
-            # member、次位是 room。写成 `to_thread(fn, since_iso, 200)` 会把时间窗当成员名、
-            # 把 200 当房间名 ⇒ SQL `WHERE member=<iso> AND room=200` 恒 0 行（2026-11-28 实测：
-            # 反控 0 行／正控 3 行），behavior_state 源因此恒 `unknown` 而 ok:true——静默假读数。
-            _safe(asyncio.to_thread(rt.store.list_behavior_states,
-                                    since=since_states, limit=200), "behavior"),
-            _safe(asyncio.to_thread(rt.store.recent_presence, since_presence, room or None, 200), "presence"),
-            _safe(get_data_coverage(), "coverage"),
-        )
-        behavior_state = {"state": "unknown", "confidence": None, "since": None, "source_ok": False}
-        if isinstance(behavior_f, list) and behavior_f:
-            latest = max(behavior_f, key=lambda s: str(s.get("ts") or ""))
-            behavior_state = {
-                "state": latest.get("activity") or latest.get("state") or "unknown",
-                "confidence": latest.get("confidence"),
-                "since": latest.get("ts"),
-                "room": latest.get("room"),
-                "source_ok": True,
-            }
-        in_home, last_change = [], None
-        if isinstance(presence_f, list):
-            for p in presence_f:
-                if p.get("name"):
-                    in_home.append({"name": p.get("name"), "via": p.get("via"),
-                                    "confidence": p.get("confidence"), "room": p.get("room"),
-                                    "last_seen": p.get("last_seen")})
-            if in_home:
-                last_change = in_home[0].get("last_seen")
-        prediction = {"available": False}
-        if person:
-            pr = await _safe(get_behavior_prediction(person=person), "prediction")
-            if pr.get("ok"):
-                prediction = {"available": True, **{k: v for k, v in pr.items() if k not in ("ok",)}}
-            else:
-                prediction = {"available": False, "note": pr.get("error")}
-        intent = await _safe(infer_behavior_intent(person=person, limit=3), "intent")
-        if not isinstance(intent, dict) or not intent.get("ok"):
-            intent = {"available": False, "note": (intent or {}).get("error") if isinstance(intent, dict) else "意图取数失败"}
-
-        cov_ok = isinstance(cov_f, dict) and cov_f.get("ok") is not False
-        sufficient = bool(cov_ok) and bool(in_home is not None)
-        result = {
-            "ok": True,
-            "as_of": as_of,
-            "stale_after_s": 120,
-            "behavior_state": behavior_state,
-            "presence": {"in_home": in_home, "last_change": last_change, "source_ok": isinstance(presence_f, list)},
-            "prediction": prediction,
-            "intent": intent,
-            "data_quality": {"coverage": cov_f if isinstance(cov_f, dict) else {}, "sufficient": sufficient, "stale_after_s": 120},
-        }
-        if not sufficient:
-            result["code"] = "DATA_INSUFFICIENT"
-        return result
+        return await build_automation_context(rt, room, member_id, window_minutes)
 
     @mcp.tool()
     async def get_automation_opportunities(

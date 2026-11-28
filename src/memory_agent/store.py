@@ -571,6 +571,15 @@ def _integrity_check_mode() -> str:
 
 # ── 主类 ───────────────────────────────────────────────────────────────────
 
+class StoreBusy(RuntimeError):
+    """读路径没能在上限内拿到业务锁（持锁方多为慢事务/清理期 VACUUM）。
+
+    联动读门面靠它把「被长写拖住」变成一次**明确的降级**（该源 ok:false＋原因），
+    而不是让调用方无限等——2026-11-29 现网 `_db 等业务锁超过 3s` 后继续等，把
+    12.47s 的尾部带进了 AF 的 10s 传输窗。⛔ 用「静默返空」代替它。
+    """
+
+
 class Store:
     """行为事件与采集任务的统一存储。"""
 
@@ -734,6 +743,30 @@ class Store:
             self._lock.acquire()
         try:
             yield
+        finally:
+            self._lock.release()
+
+    @contextmanager
+    def _lock_read(self, where: str, timeout: float | None = None):
+        """读路径的业务锁：`timeout=None` 与 `with self._lock:` 等价（无限等，存量不变）。
+
+        给了 `timeout` 就**超时抛 `StoreBusy`**：读门面（`get_automation_context`）用
+        `lock_timeout=` 把它变成「该源降级 ok:false＋原因」，⛔ 无限等把整个工具拖死
+        （2026-11-29 判定：现网 12.47s 尾部就是被 `_db`/VACUUM 的持锁等出来的）。
+        """
+        if not timeout or float(timeout) <= 0:
+            self._lock.acquire()
+            try:
+                yield True
+            finally:
+                self._lock.release()
+            return
+        if not self._lock.acquire(timeout=float(timeout)):
+            raise StoreBusy(
+                f"{where}: 业务锁 {float(timeout):g}s 内未释放"
+                "（持锁方可能是慢事务或清理期的 VACUUM）")
+        try:
+            yield True
         finally:
             self._lock.release()
 
@@ -2583,8 +2616,12 @@ class Store:
         self, room: str | None = None, member: str | None = None,
         day_from: str | None = None, day_to: str | None = None,
         limit: int = 100, status: str | None = None, offset: int = 0,
+        lock_timeout: float | None = None,
     ) -> list[dict]:
-        """查询行为事件。过滤（含 `member`）全部在 SQL 里完成，`offset` 支持翻页。"""
+        """查询行为事件。过滤（含 `member`）全部在 SQL 里完成，`offset` 支持翻页。
+
+        `lock_timeout` 非空时等锁超限抛 `StoreBusy`（联动读门面用，见 `_lock_read`）。
+        """
         conds, args = self._behavior_event_where(room, member, day_from, day_to, status)
         sql = "SELECT * FROM behavior_events"
         if conds:
@@ -2592,7 +2629,7 @@ class Store:
         sql += " ORDER BY server_ts DESC LIMIT ? OFFSET ?"
         args.extend([int(limit), int(offset)])
         conn = self.connect()
-        with self._lock:
+        with self._lock_read("Store.list_behavior_events", lock_timeout):
             rows = conn.execute(sql, args).fetchall()
         out: list[dict] = []
         for r in rows:
@@ -2809,8 +2846,13 @@ class Store:
         return sid
 
     def list_behavior_states(self, member: str | None = None, room: str | None = None,
-                             since: str | None = None, limit: int = 100) -> list[dict]:
-        """查询 canonical 行为状态（按 ts 倒序）。"""
+                             since: str | None = None, limit: int = 100,
+                             lock_timeout: float | None = None) -> list[dict]:
+        """查询 canonical 行为状态（按 ts 倒序）。
+
+        首位是 `member`、次位是 `room`（⛔ 位置传 `since`/`limit`，会静默恒空）。
+        `lock_timeout` 非空时等锁超限抛 `StoreBusy`。
+        """
         sql = "SELECT * FROM behavior_states"
         conds: list[str] = []
         args: list = []
@@ -2828,7 +2870,7 @@ class Store:
         sql += " ORDER BY ts DESC LIMIT ?"
         args.append(int(limit))
         conn = self.connect()
-        with self._lock:
+        with self._lock_read("Store.list_behavior_states", lock_timeout):
             rows = conn.execute(sql, args).fetchall()
         out: list[dict] = []
         for r in rows:
@@ -3452,7 +3494,8 @@ class Store:
     # ── 在场查询（豆包管家对接：docs/交接单_MA对接_成员档案与在场查询.md 需求2）──
 
     def recent_presence(
-        self, since_iso: str, room: str | None = None, limit: int = 500
+        self, since_iso: str, room: str | None = None, limit: int = 500,
+        lock_timeout: float | None = None,
     ) -> list[dict]:
         """最近 ``since_iso`` 之后各成员最后一次被识别到的时间与来源。
 
@@ -3471,7 +3514,7 @@ class Store:
         sql += " ORDER BY server_ts DESC LIMIT ?"
         args.append(max(50, min(int(limit), 2000)))
         conn = self.connect()
-        with self._lock:
+        with self._lock_read("Store.recent_presence", lock_timeout):
             rows = conn.execute(sql, args).fetchall()
 
         latest: dict[str, dict] = {}
