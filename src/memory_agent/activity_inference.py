@@ -23,6 +23,8 @@ MA 不做实时流（批量采集 + 人脸推送）；本模块由 runtime 周�
 from __future__ import annotations
 
 import logging
+import json
+import os
 
 from datetime import datetime, timedelta
 from typing import Any, Optional
@@ -150,6 +152,7 @@ class ActivityInferenceService:
         self.insights = getattr(runtime, "insights", None)
         self.rules = list(DEFAULT_SEQUENCE_RULES)
         self._last: dict = {}
+        self._snapshot_warned = False
 
     # ── 内部工具 ─────────────────────────────────────────────────────────
     def _friendly_names(self) -> dict[str, str]:
@@ -298,14 +301,32 @@ class ActivityInferenceService:
                 "rule_horizon_minutes": horizon,
                 "window_below_horizon": wmin < horizon,
                 "truncated": False,
+                "tag_histogram": {},
+                "rule_tag_gaps": {},
+                "unreachable_rules": [],
                 "ok": False,
                 "error": f"事件查询失败: {exc}",
             }
+            self._write_status_snapshot()
             return {"ok": False, "error": f"事件查询失败: {exc}"}
 
         scanned_raw = len(events)
         events = self._prepare_events(events, deb)
         tagged = sum(1 for e in events if e.get("tags"))
+        # 规则可达性（2026-11-29 J1 定性）：规则靠 tag 命中，某个 tag 在窗口内 0 事件
+        # ⇒ 该规则**结构性不可能**命中。以前这种「够不着」只能靠人肉翻规则表才看得出。
+        tag_hist: dict[str, int] = {}
+        for e in events:
+            for t in (e.get("tags") or ()):
+                tag_hist[str(t)] = tag_hist.get(str(t), 0) + 1
+        rule_tag_gaps: dict[str, list[str]] = {}
+        for rule in self.rules:
+            need = sorted({str(step.get("tag") or "")
+                           for step in (rule.get("steps") or []) if step.get("tag")})
+            missing = [t for t in need if not tag_hist.get(t)]
+            if missing:
+                name = str(rule.get("name") or rule.get("infer") or "")
+                rule_tag_gaps[name] = missing
 
         # 按房间分组（事件 room 由采集端由 config.rooms 推出）
         by_room: dict[str, list[dict]] = {}
@@ -381,9 +402,14 @@ class ActivityInferenceService:
             "window_below_horizon": wmin < horizon,
             "truncated": scanned_raw >= limit,
             "tagged": tagged,
+            # 标签面 + 规则可达性：谁缺什么 tag 一目了然（⛔ 再靠人肉翻规则表）
+            "tag_histogram": tag_hist,
+            "rule_tag_gaps": rule_tag_gaps,
+            "unreachable_rules": sorted(rule_tag_gaps),
         }
         self._last = {
             "ran_at": now.isoformat(timespec="seconds"),
+            "ok": True,
             "scanned": result["scanned"],
             "tagged": tagged,
             "states": len(states),
@@ -393,7 +419,11 @@ class ActivityInferenceService:
             "rule_horizon_minutes": horizon,
             "window_below_horizon": result["window_below_horizon"],
             "truncated": result["truncated"],
+            "tag_histogram": tag_hist,
+            "rule_tag_gaps": rule_tag_gaps,
+            "unreachable_rules": result["unreachable_rules"],
         }
+        self._write_status_snapshot()
         return result
 
     def status(self) -> dict:
@@ -401,6 +431,11 @@ class ActivityInferenceService:
 
         为什么要专门有这个字段：周期任务只在产出非零时打印日志，产出 0 时**什么都不说**，
         于是「规则永远够不着」和「家里真的没事发生」在日志里长得一模一样。
+
+        **取法限制（2026-11-29 链主实测纠错）**：`_last` 是**进程内**状态。`docker exec`
+        起的是新进程、`_runtime` 单例为空，所以 exec 里直接调 `status()` 永远 `ran=false`——
+        那是假象，⛔ 据此判「任务没跑」。真读数走主进程 `/api/health` 的 `activity` 块，
+        或读本轮新增的落盘快照（`_write_status_snapshot`，同目录 `activity_status.json`）。
         """
         last = dict(self._last)
         return {
@@ -410,6 +445,32 @@ class ActivityInferenceService:
             "rule_horizon_minutes": rule_horizon_minutes(self.rules),
             **last,
         }
+
+    def status_snapshot_path(self) -> str:
+        """状态快照落盘路径：与主库同目录的 ``activity_status.json``。"""
+        db_path = str(getattr(self.store, "db_path", "") or "")
+        folder = os.path.dirname(db_path) if db_path else "."
+        return os.path.join(folder or ".", "activity_status.json")
+
+    def _write_status_snapshot(self) -> None:
+        """把最近一次推断读数原子落盘，供**只读**诊断取（`docker exec cat` 即可）。
+
+        2026-11-29 纠错：`status()` 是进程内状态，`docker exec python -c status()` 起新进程
+        ⇒ 恒 `ran=false`（假象）。落一份快照后，取法不再依赖进主进程或 JWT：
+        ``docker exec <c> cat /data/activity_status.json``。写失败只提示一次，⛔ 影响推断。
+        """
+        if not getattr(self.config, "activity_status_snapshot", True):
+            return
+        path = self.status_snapshot_path()
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.status(), fh, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception as exc:  # noqa: BLE001
+            if not self._snapshot_warned:
+                self._snapshot_warned = True
+                print(f"[Activity] 状态快照写入失败（仅提示一次）: {exc}")
 
     # ── 对外读接口（GET /api/behaviors 数据源）───────────────────────────
     def current_behaviors(self, minutes: int = 30) -> list[dict]:

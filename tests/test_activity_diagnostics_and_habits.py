@@ -162,3 +162,77 @@ def test_xbox_template_text_does_not_claim_playtime():
     assert "游戏时长" not in tpl.name
     assert "累计游戏约" not in tpl.interpretation
     assert "待机" in tpl.description or "不等于" in tpl.description
+
+
+# ── 5. 标签面：子串误标必须绝迹（2026-11-29 现网 90% door / 100% computer 误标）──
+
+def test_tags_of_does_not_substring_match_inside_words():
+    from memory_agent.insights.utils import tags_of
+
+    # indoor 里含 door；MAC 段 1d0pcleggek01 里含 pc —— 都不许再被标成活动信号
+    assert "door" not in tags_of("sensor.xiaomi_cn_123456_indoor_pipe_temp_1", "")
+    assert "computer" not in tags_of("sensor.xiaomi_cn_1d0pcleggek01_th", "")
+    # 真信号仍要命中
+    assert "door" in tags_of("binary_sensor.lumi_contact_magnet_1", "")
+    assert "door" in tags_of("binary_sensor.door_contact_1", "")
+    assert "presence" in tags_of("binary_sensor.motion_1", "")
+    assert "media" in tags_of("media_player.tv_main", "")
+    assert "light" in tags_of("light.ceiling_1", "")
+    assert "cover" in tags_of("cover.curtain_1", "")
+    assert "climate" in tags_of("climate.ac_living", "")
+    assert "appliance" in tags_of("switch.plug_1", "")
+    # 普通传感器不该被贴上任何活动标签
+    assert tags_of("sensor.humidity_1", "") == set()
+
+
+# ── 6. 规则可达性：缺 tag 的规则必须点名（J1 三重原因之一）────────────────────
+
+def test_run_reports_rules_that_structurally_cannot_fire(tmp_path):
+    import json
+
+    class _EvStore:
+        db_path = str(tmp_path / "ma.db")
+
+        def query_events(self, start=None, end=None, order=None, limit=5000):
+            return [
+                {"entity_id": "binary_sensor.door_contact_1", "new_state": "on",
+                 "room": "书房", "ts": "2026-11-29T10:00:00"},
+                {"entity_id": "light.ceiling_1", "new_state": "on",
+                 "room": "书房", "ts": "2026-11-29T10:01:00"},
+            ]
+
+        def recent_presence(self, since_iso):
+            return []
+
+    svc = ActivityInferenceService(_FakeRT(_EvStore()))
+    res = svc.run()
+    assert res["ok"] is True
+    # 两条依赖 climate 的规则 24h 内不可能命中；「房间移动」只依赖 door，不该被点名
+    assert "书房工作" in res["unreachable_rules"]
+    assert "就寝" in res["unreachable_rules"]
+    assert res["rule_tag_gaps"]["书房工作"] == ["climate", "computer"]
+    assert "房间移动" not in res["unreachable_rules"]
+    assert res["tag_histogram"].get("door") == 1
+
+    # 只读快照：⛔ 依赖进主进程，`docker exec cat` 就能取
+    snap = json.loads(open(svc.status_snapshot_path(), encoding="utf-8").read())
+    assert snap["ran"] is True and snap["ok"] is True
+    assert snap["scanned"] == 2
+    assert "书房工作" in snap["unreachable_rules"]
+
+
+def test_status_snapshot_survives_query_failure(tmp_path):
+    """查询失败也要落快照（⛔ 让只读取数只有「没有这个文件」一种失败形状）。"""
+    import json
+
+    class _BrokenStore:
+        db_path = str(tmp_path / "ma.db")
+
+        def query_events(self, **kw):
+            raise RuntimeError("database is locked")
+
+    svc = ActivityInferenceService(_FakeRT(_BrokenStore()))
+    svc.run()
+    snap = json.loads(open(svc.status_snapshot_path(), encoding="utf-8").read())
+    assert snap["ran"] is True and snap["ok"] is False
+    assert "查询失败" in snap["error"]

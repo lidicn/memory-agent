@@ -92,6 +92,8 @@ def activity_notice(res: dict, day: str, last_notice: str) -> tuple[str | None, 
         )
     else:
         kind = "idle_rules"
+        gaps = res.get("rule_tag_gaps") or {}
+        missing_tags = sorted({t for tags in gaps.values() for t in tags})
         line = (
             f"[Activity] 空转告警：窗口 {res.get('window_minutes_used')} 分钟"
             f"内扫 {res.get('scanned')} 事件"
@@ -99,6 +101,8 @@ def activity_notice(res: dict, day: str, last_notice: str) -> tuple[str | None, 
             f"规则最长跨度 {res.get('rule_horizon_minutes')} 分钟"
             + ("，窗口低于规则跨度" if res.get("window_below_horizon") else "")
             + ("，事件数触顶已截断" if res.get("truncated") else "")
+            + (f"；{len(gaps)} 条规则结构性不可命中（缺 tag: {'/'.join(missing_tags)}）"
+               if gaps else "")
         )
     note = f"{day}|{kind}"
     if note == last_notice:

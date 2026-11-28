@@ -530,13 +530,37 @@ def capability_of(entity_id: str) -> str:
     return parts[-1] if parts else tail
 
 
+def _id_token_hit(low: str, token: str) -> bool:
+    """实体 id 上的 token 匹配——**必须整段命中**，⛔ 子串。
+
+    2026-11-29 现网误标：`..._indoor_pipe_temp_...` 因 **indoor 里含 door** 被标成门磁
+    （351 条 door 里 316 条＝90% 是这种误命中），MAC 段 `1d0pcleggek01` 因含 `pc` 把温湿度
+    传感器标成电脑（194 条全错）。规则引擎靠 tag 命中，误标等于往规则面里灌假证据。
+    口径：实体名（域后的部分）按非字母数字切段，token 与某段**全等**才算；
+    带点的 token（`light.` / `cover.` / `climate.`）按域前缀匹配。
+    """
+    tok = (token or "").strip("._-").lower()
+    if not tok:
+        return False
+    tail = low.split(".", 1)[-1] if "." in low else low
+    segs = re.split(r"[^a-z0-9]+", tail)
+    if token.endswith("."):               # 域级 token：light. / cover. / climate.
+        return low.split(".", 1)[0] == tok
+    if token.startswith("."):             # 尾缀标记：.tv —— 按整段判
+        return tok in segs
+    if "." in token:                      # 形如 media_player（域本身）
+        return low.split(".", 1)[0] == tok
+    return tok in segs
+
+
 def tags_of(eid: str, name: str) -> set:
     """从 entity_id 和 name 提取标签集合。"""
     low = (eid or "").lower()
     nm = name or ""
     tags = set()
     for tag, (id_tokens, name_tokens) in TAG_RULES.items():
-        if any(t in low for t in id_tokens) or any(t in nm for t in name_tokens):
+        # 中文名仍用子串（门/窗/灯 这类词本身足够判别）；id 侧改为整段命中
+        if any(_id_token_hit(low, t) for t in id_tokens) or any(t in nm for t in name_tokens):
             tags.add(tag)
     return tags
 
