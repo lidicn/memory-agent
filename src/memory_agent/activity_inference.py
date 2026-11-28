@@ -288,6 +288,19 @@ class ActivityInferenceService:
         try:
             events = self.store.query_events(start=start, end=end, order="asc", limit=limit)
         except Exception as exc:  # pragma: no cover
+            # 2026-11-29 诊断缺口：这里以前只 return，不写 `_last` ⇒ `status()` 报
+            # `ran=false`，"任务没在跑" 与 "查询每轮都抛" 长得一模一样。
+            self._last = {
+                "ran_at": now.isoformat(timespec="seconds"),
+                "scanned": 0, "tagged": 0, "states": 0,
+                "persisted": 0, "candidates": 0,
+                "window_minutes_used": wmin,
+                "rule_horizon_minutes": horizon,
+                "window_below_horizon": wmin < horizon,
+                "truncated": False,
+                "ok": False,
+                "error": f"事件查询失败: {exc}",
+            }
             return {"ok": False, "error": f"事件查询失败: {exc}"}
 
         scanned_raw = len(events)

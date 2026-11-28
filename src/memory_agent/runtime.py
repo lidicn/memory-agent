@@ -62,6 +62,50 @@ from .announcer import Announcer
 HEALTH_PROBE_TIMEOUT_SECONDS = env_float("MA_HEALTH_PROBE_TIMEOUT_SECONDS", 5.0, lo=0.5)
 
 
+def activity_notice(res: dict, day: str, last_notice: str) -> tuple[str | None, str]:
+    """把一次行为推断的结果转成一行日志——**三种「无产出」各自开口**（⛔ 静默）。
+
+    2026-11-29 现网事实：容器 168h 日志里 `[Activity]` 零行，而 `events` 百万行、
+    `behavior_states` 0 行。根因是过去只有「有产出」才打印，其余三态全静默、且长得
+    一模一样：
+    - `ok=false`（`query_events` 抛错；旧版连 `_last` 都不写 ⇒ `status()` 报 ran=false）
+    - `ok=true` 且 `scanned=0`（窗口内 0 事件：可能时间口径/时区不符，也可能真安静）
+    - `ok=true` 且 `scanned>0` 但 0 状态 0 候选（规则面够不着）
+
+    限频口径：按「日 + 形状」去重——同一形状同一天只打一条，形状变化立刻打。
+    返回 ``(要打印的行或 None, 新的去重标记)``；有产出时照旧每次打印。
+    """
+    if res.get("ok") and (res.get("persisted") or res.get("candidates")):
+        return (
+            f"[Activity] 行为推断：扫描 {res.get('scanned')} 事件，"
+            f"产出 {res.get('persisted')} 状态 / {res.get('candidates')} 候选"
+        ), last_notice
+
+    if not res.get("ok"):
+        kind = "error"
+        line = f"[Activity] 推断失败（本轮 0 状态，下一轮重试）：{res.get('error')}"
+    elif not res.get("scanned"):
+        kind = "empty_window"
+        line = (
+            f"[Activity] 窗口空转：{res.get('window_minutes_used')} 分钟窗口内 0 事件"
+            "（⛔ 别读成「家里安静」：先核 query_events 的时间口径/时区与 events 表活度）"
+        )
+    else:
+        kind = "idle_rules"
+        line = (
+            f"[Activity] 空转告警：窗口 {res.get('window_minutes_used')} 分钟"
+            f"内扫 {res.get('scanned')} 事件"
+            f"（带规则标签 {res.get('tagged')} 个），0 状态 0 候选；"
+            f"规则最长跨度 {res.get('rule_horizon_minutes')} 分钟"
+            + ("，窗口低于规则跨度" if res.get("window_below_horizon") else "")
+            + ("，事件数触顶已截断" if res.get("truncated") else "")
+        )
+    note = f"{day}|{kind}"
+    if note == last_notice:
+        return None, last_notice
+    return line, note
+
+
 class AppRuntime:
     """进程级依赖容器。"""
 
@@ -857,38 +901,22 @@ class AppRuntime:
         间隔由 ``activity_interval_seconds`` 控制（默认 300s）；MA 定位为权威记忆
         而非实时触发（实时反应由管家 websocket 承担），故低频批处理即可。
         总开关 ``activity_inference_enabled`` 默认开；单次失败仅记录不影响主流程。
+        无产出时的开口口径见模块级 ``activity_notice()``（三态各自开口，⛔ 静默）。
         """
         interval = max(60, int(getattr(self.config, "activity_interval_seconds", 300) or 300))
         last_habit_day = ""
         last_process_day = ""
-        last_idle_day = ""
+        last_notice = ""
         try:
             await asyncio.sleep(60)  # 首跑延时，避开启动期采集/对账争抢
             while True:
                 if getattr(self.config, "activity_inference_enabled", True):
                     try:
                         res = await asyncio.to_thread(self.activity.run)
-                        if res.get("ok") and (res.get("persisted") or res.get("candidates")):
-                            print(
-                                f"[Activity] 行为推断：扫描 {res.get('scanned')} 事件，"
-                                f"产出 {res.get('persisted')} 状态 / {res.get('candidates')} 候选"
-                            )
                         day = now_local(self.config.tz_offset_hours).strftime("%Y-%m-%d")
-                        # 空转必须自己开口。过去只有产出非零才打印，于是「规则结构性
-                        # 够不着」和「家里确实安静」在日志里长得一模一样——生产实测
-                        # behavior_states 连续一个月 0 行，没有任何一行日志提示过。
-                        if (res.get("ok") and res.get("scanned")
-                                and not res.get("persisted") and not res.get("candidates")
-                                and day != last_idle_day):
-                            last_idle_day = day
-                            print(
-                                f"[Activity] 空转告警：窗口 {res.get('window_minutes_used')} 分钟"
-                                f"内扫 {res.get('scanned')} 事件"
-                                f"（带规则标签 {res.get('tagged')} 个），0 状态 0 候选；"
-                                f"规则最长跨度 {res.get('rule_horizon_minutes')} 分钟"
-                                + ("，窗口低于规则跨度" if res.get("window_below_horizon") else "")
-                                + ("，事件数触顶已截断" if res.get("truncated") else "")
-                            )
+                        line, last_notice = activity_notice(res, day, last_notice)
+                        if line:
+                            print(line)
                         # 任务 D：每日一次从 behavior_states 沉淀长期习惯
                         if day != last_habit_day:
                             hres = await asyncio.to_thread(self.activity.infer_habits)

@@ -1017,6 +1017,49 @@ async def build_automation_context(rt, room: str = "", member_id: str = "",
     return result
 
 
+async def count_observed_days(store, target: str, since_iso: str,
+                              limit: int = 5000,
+                              lock_timeout: float | None = CTX_READ_LOCK_TIMEOUT):
+    """该成员在窗口内有样本的**天数**——以原始样本为主源，推断产物为辅源。
+
+    背景（2026-11-29 J3 真因）：旧实现只数 ``behavior_states``（行为推断的**产物**）。
+    该表为 0 行时 ``observed_days`` 恒 0，把「推断任务没产出」报成「这个成员样本不足」——
+    又一条「恒假但 ok:true」。`behavior_events`／`events` 有真实样本时必须照实算。
+
+    返回 ``(天数, {"behavior_events": n, "behavior_states": m})``，两源并集去重；
+    分开回是为了让调用方看得出「样本从哪来」（⛔ 只有一个含糊的总数）。
+    """
+    ev_days: set[str] = set()
+    st_days: set[str] = set()
+
+    try:
+        events = await asyncio.to_thread(
+            store.list_behavior_events, member=target or None,
+            day_from=str(since_iso)[:10], limit=limit, lock_timeout=lock_timeout)
+        for ev in events or []:
+            day = str(ev.get("server_ts") or ev.get("ts") or "")[:10]
+            if day:
+                ev_days.add(day)
+    except Exception:  # noqa: BLE001 - 单源失败仍有另一源，不整体失败
+        ev_days = set()
+
+    try:
+        states = await asyncio.to_thread(
+            store.list_behavior_states, since=since_iso, limit=limit,
+            lock_timeout=lock_timeout)
+        for st in states or []:
+            if target and (st.get("member") or "") != target:
+                continue
+            day = str(st.get("ts") or "")[:10]
+            if day:
+                st_days.add(day)
+    except Exception:  # noqa: BLE001
+        st_days = set()
+
+    return len(ev_days | st_days), {"behavior_events": len(ev_days),
+                                    "behavior_states": len(st_days)}
+
+
 def _build_server():
     if not MCP_AVAILABLE:
         return None
@@ -3363,18 +3406,10 @@ def _build_server():
             target = m.get("name") or ""
 
         since = (now - _dt.timedelta(days=days)).isoformat(timespec="seconds")
-        obs_days = 0
-        try:
-            # 同上：⛔ 位置传参（首位 member、次位 room）——写成 `(since, 3000)` 会让
-            # observed_days 恒 0 ⇒ `sufficient`/`insufficient_data` 恒「不够」，把「样本不足」
-            # 这个判据变成恒真（2026-11-28 实测反控 0 行／正控 3 行）。
-            states = await asyncio.to_thread(rt.store.list_behavior_states,
-                                             since=since, limit=3000)
-            if isinstance(states, list):
-                obs_days = len({str(s.get("ts") or "")[:10] for s in states
-                                if (not target or (s.get("member") or "") == target)})
-        except Exception:  # noqa: BLE001
-            obs_days = 0
+        # observed_days 以**原始样本**为主源（behavior_events），推断产物（behavior_states）
+        # 只作并集补充：旧实现只数后者，2026-11-29 现网该表 0 行 ⇒ observed_days 恒 0，
+        # 「推断没产出」被报成「该成员样本不足」——恒假但 ok:true。
+        obs_days, obs_by = await count_observed_days(rt.store, target, since)
 
         res = await asyncio.to_thread(rt.activity.infer_habits, days, min_days)
         if not isinstance(res, dict) or not res.get("ok"):
@@ -3394,6 +3429,7 @@ def _build_server():
             "granularity": granularity,
             "weeks": weeks,
             "observed_days": obs_days,
+            "observed_days_by": obs_by,
             "min_days": min_days,
             "habits": habits,
             "sufficient": sufficient,

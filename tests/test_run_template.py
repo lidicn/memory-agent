@@ -411,7 +411,9 @@ def test_run_template_xbox_two_candidates_merges_without_internal():
     assert ent["resolved"] == ["media_player.tv_main", "media_player.tv_play"]
     # summary 里的 {total_human} 必须是实值，⛔ "0秒" / ⛔ 空
     assert "14小时29分" in out["summary_text"], out["summary_text"]
-    assert "累计游戏约 0秒" not in out["summary_text"]
+    # 口径也要诚实：算的是 HDMI 3 输入**在位**时长，⛔ 冒充游戏时长（2026-11-29 定性）
+    assert "在位" in out["summary_text"]
+    assert "游戏时长" not in out["summary_text"].replace("≠ 实际游戏时长", "")
 
 
 def test_run_template_xbox_single_candidate_still_not_crashing():

@@ -107,8 +107,9 @@ class BehaviorInsight:
 BUILTIN_INSIGHTS: list[BehaviorInsight] = [
     BehaviorInsight(
         id="xbox_daily_usage",
-        name="Xbox 每日游戏时长",
-        description="统计用户每天使用 Xbox 游戏的时长，通过 HDMI 3 输入源判断",
+        name="Xbox（HDMI 3）输入在位时长",
+        description="统计电视 HDMI 3 输入源的**在位时长**；⛔ 不等于实际游戏时长"
+                    "（盒子待机/桌面/看片都算在位，2026-11-29 实测单日占用率 88.8%）",
         category="media",
         entities=[
             EntityQuery(
@@ -121,23 +122,27 @@ BUILTIN_INSIGHTS: list[BehaviorInsight] = [
                 metric="duration"
             )
         ],
-        pattern="当 media_player 的 source 属性为 'HDMI 3' 时，表示用户在使用 Xbox 游戏",
+        pattern="media_player 的 source 属性为 'HDMI 3' ⇒ 电视当前输入源是该盒子接口"
+                "（**在位**，⛔ 不代表在玩：待机/桌面/看片同样在位）",
         confidence=0.95,
         sample_days=14,
         nr_condition="""
-// 查询条件：统计今日 HDMI 3 使用时长
+// 查询条件：统计今日 HDMI 3 输入源**在位**时长（⛔ 游戏时长）
 // 1. 获取 media_player.xiaomi_rmh1_6103_play_control 的历史状态
-// 2. 筛选 source = "HDMI 3" 的时段
-// 3. 计算总时长（playing + idle 状态都算）
+// 2. 筛 source = "HDMI 3" 的时段（在位即计入）
+// 3. 计算总时长（playing + idle + 待机同接口都算在位）
+// 真要区分"在玩"需另取判据：media_player.state == playing /
+// app_name 含 Xbox / media_content_id 非空——本模板不冒充游戏时长
 """.strip(),
         nr_action="""
 // 执行动作：
-// 方案 A：记录到日志/统计
-// 方案 B：如果超过阈值（如 2 小时），发送提醒
-// 方案 C：联动灯光/窗帘营造游戏氛围
+// 方案 A：记录到日志/统计（口径＝HDMI 3 在位）
+// 方案 B：如果超过阈值（如 2 小时），发送提醒（提醒文案须写"输入源在位"）
+// 方案 C：联动灯光/窗帘营造游戏氛围（须先有真播放判据，⛔ 按在位时长判）
 """.strip(),
         default_days=2,
-        interpretation="在 {window} 内，Xbox（电视 HDMI 3 输入源）累计游戏约 {total_human}。",
+        interpretation="在 {window} 内，电视 HDMI 3 输入源在位约 {total_human}"
+                       "（**输入源在位 ≠ 实际游戏时长**）。",
         created_at=datetime.now().isoformat(),
         updated_at=datetime.now().isoformat()
     ),

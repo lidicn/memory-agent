@@ -192,5 +192,9 @@ def test_periodic_activity_task_warns_on_idle_runs():
     from memory_agent import runtime
 
     src = inspect.getsource(runtime.AppRuntime._periodic_activity_inference)
-    assert "空转告警" in src, "0 产出必须自己开口，不许退回「没日志=没事」"
-    assert "last_idle_day" in src, "空转告警要按天节流，不能每 5 分钟刷一条"
+    assert "activity_notice(" in src, "0 产出必须自己开口，不许退回「没日志=没事」"
+    assert "last_notice" in src, "0 产出提示要节流，不能每 5 分钟刷一条"
+    # 2026-11-29 起口径更严：三种「无产出」必须各自开口（error／窗口空／规则空转）
+    helper = inspect.getsource(runtime.activity_notice)
+    for marker in ("推断失败", "窗口空转", "空转告警"):
+        assert marker in helper, f"{marker} 这一态必须自己开口"
