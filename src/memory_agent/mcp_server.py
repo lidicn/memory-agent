@@ -1012,6 +1012,16 @@ async def build_automation_context(rt, room: str = "", member_id: str = "",
     }
     if degraded:
         result["degraded"] = degraded
+        # P2 排查件（2026-11-30）：AF 报超时但 MA 没有 MCP-SLOW 行 ⇒ 需要「锁告警时刻
+        # 这一请求降级了哪一源」的可对时日志。只在真有降级时打，⛔ 每轮刷屏。
+        try:
+            print(
+                "[MCP] get_automation_context 部分降级: "
+                + ", ".join(f"{d.get('source')}={d.get('code')}" for d in degraded)
+                + f" timings_ms={timings}"
+            )
+        except Exception:  # noqa: BLE001 - 日志失败不得影响工具
+            pass
     if not sufficient:
         result["code"] = "DATA_INSUFFICIENT"
     return result

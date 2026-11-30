@@ -637,6 +637,41 @@ class InsightService:
         return clip_to_time_range(seg_start, seg_end, tr)
 
 
+    def _prior_meta(self, prior_row: dict | None, window_start: datetime) -> dict:
+        """判定「窗口起点前最后一次事件」是否已陈旧到**不该外推**。
+
+        背景（2026-11-30 AF-PM 补测）：电脑/墙壁开关/空调在 48h 窗口内**零事件**，
+        而 prior 分别在 4 天、11 天前 ⇒ 旧逻辑把陈旧的 on/cool 外推成「整窗 1 次会话
+        48h0m」。这不是切分 bug（切分逻辑不改），是**陈旧 prior 外推**。
+
+        阈值依据（默认 24h，`usage_stale_prior_hours` 可配）：家庭设备事件稀疏
+        （空调全表 35 条/月 ≈ 20 小时才一条），正常「昨晚开到今早」约 8–12h、白天常开
+        8–10h，都落在 24h 内；而现网异常样本的 prior 是 4 天与 11 天前 ⇒ 24h 能把
+        「整夜开」与「设备离线/事件缺失」分开。
+        """
+        ts = self._parse(prior_row.get("ts", "")) if prior_row else None
+        if ts is None:
+            return {"prior_ts": None, "prior_age_seconds": None,
+                    "stale_prior": False, "prior_stale_threshold_hours": None}
+        age = (window_start - ts).total_seconds()
+        thr_hours = float(getattr(self.config, "usage_stale_prior_hours", 24) or 24)
+        return {
+            "prior_ts": ts.isoformat(sep="T"),
+            "prior_age_seconds": round(age, 1),
+            "stale_prior": age > thr_hours * 3600,
+            "prior_stale_threshold_hours": thr_hours,
+        }
+
+    def _stale_notice(self, meta: dict, was_on: bool) -> str:
+        """陈旧 prior 且「本该外推」时才写 notice（⛔ 静默当整窗）。"""
+        if not (meta.get("stale_prior") and was_on):
+            return ""
+        age_h = float(meta.get("prior_age_seconds") or 0) / 3600
+        thr_h = meta.get("prior_stale_threshold_hours")
+        return (f"不外推整窗：窗口起点前最后一次事件已在 {age_h:.1f} 小时前"
+                f"（阈值 {thr_h:g}h）；窗口内无事件时累计为 0"
+                "（设备离线/事件缺失常见）")
+
     def _usage_one(
         self,
         entity_id: str,
@@ -665,7 +700,12 @@ class InsightService:
 
         segments: list[dict] = []
         cur_start: datetime | None = None
-        if prior and is_on(prior[0].get("new_state")):
+        prior_row = prior[0] if prior else None
+        prior_on = bool(prior_row is not None and is_on(prior_row.get("new_state")))
+        meta = self._prior_meta(prior_row, window_start)
+        # 只有 prior **新鲜**才允许把状态外推到窗口起点（陈旧外推＝把离线/缺事件的
+        # 4 天、11 天前状态算成整窗；⛔ 改切分逻辑，只收窄入口条件）。
+        if prior_on and not meta["stale_prior"]:
             cur_start = window_start
 
         on_count = off_count = 0
@@ -732,6 +772,10 @@ class InsightService:
             "by_day_seconds": by_day,
             "raw_event_count": len(rows),
         }
+        out.update(meta)
+        stale_note = self._stale_notice(meta, prior_on)
+        if stale_note:
+            out["notice"] = stale_note
         if include_timeline:
             out["timeline"] = timeline[:200]
         if not rows and not prior:
@@ -795,7 +839,12 @@ class InsightService:
 
         segments: list[dict] = []
         cur_start: datetime | None = None
-        if matches(cur_attr):
+        prior_row = prior[0] if prior else None
+        meta = self._prior_meta(prior_row, window_start)
+        attr_on = bool(matches(cur_attr))
+        # 与 `_usage_one` 同口径：陈旧 prior⛔ 外推到窗口起点（否则「11 天前 HDMI 3」
+        # 会被算成整窗在位；切分逻辑本身不动，只收窄入口条件）。
+        if attr_on and not meta["stale_prior"]:
             cur_start = window_start
 
         match_count = 0
@@ -864,6 +913,10 @@ class InsightService:
             "by_day_seconds": by_day,
             "raw_event_count": len(rows),
         }
+        out.update(meta)
+        stale_note = self._stale_notice(meta, attr_on)
+        if stale_note:
+            out["notice"] = stale_note
         if include_timeline:
             out["timeline"] = timeline[:200]
         if not rows and not prior:

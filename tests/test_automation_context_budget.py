@@ -156,6 +156,21 @@ def test_read_lock_wait_is_bounded_and_raises_store_busy(tmp_path):
 
 # ── P2/P4：单源慢 ⇒ 该源降级、其余源照旧 ─────────────────────────────────────
 
+def test_degraded_request_is_logged_with_source_and_timings(capsys):
+    """P2 排查件（2026-11-30）：AF 报超时但 MA 没有 MCP-SLOW 行 ⇒ 降级必须落日志，
+    且带 source/code 与 timings_ms，才能和 Store 锁告警对时。"""
+    store = _Store(block_key="states")
+    try:
+        elapsed, out = _run_measured(_RT(store), member_id="m1")
+    finally:
+        store.gate.set()
+
+    assert out["partial"] is True
+    text = capsys.readouterr().out
+    assert "[MCP] get_automation_context 部分降级" in text, text
+    assert "behavior_state=UPSTREAM_TIMEOUT" in text, text
+    assert "timings_ms=" in text, text
+
 def test_slow_behavior_state_degrades_that_source_only():
     store = _Store(block_key="states")   # 一直拿不到 ⇒ 只能靠预算收口
     try:

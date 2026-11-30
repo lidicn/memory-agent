@@ -20,6 +20,7 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 from contextlib import contextmanager
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -653,6 +654,7 @@ class Store:
         # db_path + ".bak*"，两边永不相交 → 损坏时"自动恢复"永远空跑。现在两处都找。
         self.backup_dir = backup_dir or ""
         self._lock = threading.RLock()
+        self._lock_holder: dict | None = None   # 持锁溯源：{"where":..., "since": monotonic()}
         self._conn: sqlite3.Connection | None = None
         self._closed = False  # D13: close() 后置 True，阻止关停后静默重连
 
@@ -735,16 +737,40 @@ class Store:
         口径与 checkpoint 的 `acquire(timeout=5.0)` 对齐（审计 20261012 · D3 第 2 条），但**不**把
         超时变成异常：这些调用点遍布写路径，"拿不到锁就失败"会让一次 VACUUM 波及全部业务写。
         超时只负责把「谁在抢锁、抢了多久」变成日志里的事实。
+
+        2026-11-30 追加**持锁者溯源**（P2 排查件）：等锁告警里带「当前持锁方＋已持秒数」，
+        释放时若持有超过阈值再落一条「长持有」——这样从日志就能看出是 retention DELETE、
+        VACUUM 还是批量写把读路径拖住，⛔ 只报「等锁超 3s」却不知道谁持的。
         """
-        if not self._lock.acquire(timeout=DB_LOCK_WARN_AFTER_SECONDS):
+        holder = self._lock_holder
+        acquired = self._lock.acquire(timeout=DB_LOCK_WARN_AFTER_SECONDS)
+        if not acquired:
+            tip = ""
+            if holder:
+                tip = (f"（当前持锁方={holder.get('where')}，"
+                       f"已持 {time.monotonic() - holder.get('since', time.monotonic()):.1f}s）")
             logging.getLogger(__name__).warning(
-                "[Store] %s 等业务锁超过 %gs（持锁方可能是慢事务或清理期的 VACUUM），继续等待",
-                where, DB_LOCK_WARN_AFTER_SECONDS)
+                "[Store] %s 等业务锁超过 %gs（持锁方可能是慢事务或清理期的 VACUUM）%s，继续等待",
+                where, DB_LOCK_WARN_AFTER_SECONDS, tip)
             self._lock.acquire()
+        # 只在最外层记录持有者（RLock 可重入，内层不覆盖外层）
+        if self._lock_holder is None:
+            self._lock_holder = {"where": where, "since": time.monotonic()}
+            outermost = True
+        else:
+            outermost = False
+        held_since = time.monotonic()
         try:
             yield
         finally:
+            held = time.monotonic() - held_since
+            if outermost:
+                self._lock_holder = None
             self._lock.release()
+            if held > DB_LOCK_WARN_AFTER_SECONDS:
+                logging.getLogger(__name__).warning(
+                    "[Store] %s 持锁 %.1fs（超阈值 %gs），已释放",
+                    where, held, DB_LOCK_WARN_AFTER_SECONDS)
 
     @contextmanager
     def _lock_read(self, where: str, timeout: float | None = None):

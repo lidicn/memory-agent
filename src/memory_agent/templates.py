@@ -797,10 +797,15 @@ def _build_summary(tpl, entities_out, window_label: str) -> str:
             continue
         metric = e["metric"]
         if metric == "duration":
-            parts.append(
+            line = (
                 f"{e['friendly_name']} 累计 {res.get('total_on_human', '0秒')}"
                 f"（{res.get('sessions', 0)} 次会话，日均 {res.get('daily_average_human', '0秒')}）"
             )
+            # 2026-11-30：陈旧 prior 不外推时必须点名（⛔ 静默报整窗）
+            if res.get("stale_prior"):
+                age_h = float(res.get("prior_age_seconds") or 0) / 3600
+                line += f"（起点前最后事件已在 {age_h:.1f} 小时前，未外推整窗）"
+            parts.append(line)
             ctx.setdefault("total_human", res.get("total_on_human", ""))
         elif metric == "count":
             parts.append(f"{e['friendly_name']} 命中 {res.get('match_count', 0)} 次")
