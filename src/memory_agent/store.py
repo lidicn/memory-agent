@@ -742,7 +742,7 @@ class Store:
         释放时若持有超过阈值再落一条「长持有」——这样从日志就能看出是 retention DELETE、
         VACUUM 还是批量写把读路径拖住，⛔ 只报「等锁超 3s」却不知道谁持的。
         """
-        holder = self._lock_holder
+        holder = getattr(self, "_lock_holder", None)
         acquired = self._lock.acquire(timeout=DB_LOCK_WARN_AFTER_SECONDS)
         if not acquired:
             tip = ""
@@ -753,8 +753,9 @@ class Store:
                 "[Store] %s 等业务锁超过 %gs（持锁方可能是慢事务或清理期的 VACUUM）%s，继续等待",
                 where, DB_LOCK_WARN_AFTER_SECONDS, tip)
             self._lock.acquire()
-        # 只在最外层记录持有者（RLock 可重入，内层不覆盖外层）
-        if self._lock_holder is None:
+        # 只在最外层记录持有者（RLock 可重入，内层不覆盖外层）。
+        # 用 getattr 取值：既有用例用「只有 _lock 的假 store」直接调本方法，⛔ 因缺属性炸掉。
+        if getattr(self, "_lock_holder", None) is None:
             self._lock_holder = {"where": where, "since": time.monotonic()}
             outermost = True
         else:
