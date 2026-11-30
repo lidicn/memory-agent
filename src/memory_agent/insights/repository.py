@@ -533,6 +533,30 @@ class StoreRepository:
         """
         return bool(getattr(self._scan_state, "truncated", False))
 
+    def last_event_before(self, tr: Any, entity_id: str) -> Optional[EventRecord]:
+        """返回窗口起点**之前**该实体的最后一条事件（单行、索引定位）。
+
+        2026-11-30（链主派单：`get_device_usage` 8.1–10.2s）：`_device_usage_one` 原先
+        用 `load_events(365 天大窗口)` 找这一行——每个设备 366 天 × 24 小时格的
+        UNION ALL 分层扫描（21 个设备 ≈ 7,700 条语句），而且那个窗口的配额
+        （日 81／小时 3）还会被截断、日志刷「未读全」。语义上这里**只要一行**：
+        沿 `idx_events_entity_cover(entity_id, ts, …)` 从窗口起点反向定位一步即可，
+        与窗口多大无关。**不改** `load_events` 的配额口径（那条由 DCD 裁定）。
+        """
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return None
+        start_ts = float(getattr(tr, "start_ts", 0) or 0)
+        if not start_ts:
+            return None
+        rows = self._execute(
+            "SELECT id, ts, day, room, entity_id, domain, action, person, "
+            "old_state, new_state, attrs_json FROM events "
+            "WHERE entity_id = ? AND ts < ? ORDER BY ts DESC LIMIT 1",
+            [eid, _to_iso(start_ts)],
+        )
+        return self._to_record(rows[0]) if rows else None
+
     def count_events(self, tr: Any, entity_ids: Any = None, rooms: Any = None,
                      domains: Any = None, behavior_only: bool = False,
                      exclude_entity_ids: Any = None,

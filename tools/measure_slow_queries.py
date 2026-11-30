@@ -14,6 +14,9 @@
     # 低峰窗口直接量主库（必须先显式确认；白天跑会被工具拒绝）
     docker exec memory-agent python /app/tools/measure_slow_queries.py --n 2 --allow-prod
     docker exec memory-agent python /app/tools/measure_slow_queries.py --n 2 --json
+    # get_device_usage 单测（2026-11-30 prior 单行化后的复测口）
+    docker exec memory-agent python /app/tools/measure_slow_queries.py --n 2 \
+        --only device_usage --usage-room 书房 --usage-days 1 --json
 
 2026-11-30 受挫记录（链主现场）：直接量主库时 audit 分段把 `_db` 持锁 **175.2s**，
 被按 PID 清理——量具本身也会拖生产。所以默认拒绝量活库主库。
@@ -211,6 +214,29 @@ def _run_coverage(ins, days: int, n: int) -> list[dict]:
     return rows
 
 
+def _run_device_usage(ins, days: int, n: int, room: str) -> list[dict]:
+    """`get_device_usage` 的端到端耗时（2026-11-30：prior 单行化后的复测口）。
+
+    口径与 AF 直连一致：`device_usage(room=…, days=…)`——不传 entity_id，走房间解析。
+    `data_truncated` 一并带出：它证明「未读全」已经显式，而不是只看耗时。
+    """
+    rows = []
+    for _ in range(n):
+        t0 = time.perf_counter()
+        res = ins.device_usage(room=room, days=days)
+        total = (time.perf_counter() - t0) * 1000.0
+        rows.append({
+            "ok": res.get("ok"),
+            "total_ms": round(total, 1),
+            "device_count": res.get("device_count"),
+            "total_on_seconds": res.get("total_on_seconds"),
+            "data_truncated": res.get("data_truncated"),
+            "room": room,
+            "days": days,
+        })
+    return rows
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="audit/data_quality/coverage 分段计时（只读）")
     ap.add_argument("--n", type=int, default=2)
@@ -223,7 +249,10 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-prod", action="store_true",
                     help="允许直接量现网主库（只应在低峰窗口用）")
     ap.add_argument("--only", default="",
-                    help="只量其中几枚（逗号分隔：audit,data_quality,coverage；默认全量）")
+                    help="只量其中几枚（逗号分隔：audit,data_quality,coverage,device_usage；默认前三）")
+    ap.add_argument("--usage-room", default="书房",
+                    help="device_usage 的房间（默认书房＝AF 报 8.5s 的那一档）")
+    ap.add_argument("--usage-days", type=int, default=1)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -271,6 +300,9 @@ def main(argv=None) -> int:
         out["data_quality"] = _run_quality(ins, args.quality_days, max(1, args.n))
     if "coverage" in only:
         out["coverage"] = _run_coverage(ins, args.coverage_days, max(1, args.n))
+    if "device_usage" in only:
+        out["device_usage"] = _run_device_usage(
+            ins, args.usage_days, max(1, args.n), args.usage_room)
     store.close()
 
     if args.json:
@@ -278,7 +310,7 @@ def main(argv=None) -> int:
         return 0
 
     print(f"== provenance == {json.dumps(provenance, ensure_ascii=False)}")
-    for name in ("audit", "data_quality", "coverage"):
+    for name in ("audit", "data_quality", "coverage", "device_usage"):
         if name not in out:
             continue
         print(f"== {name} ==")

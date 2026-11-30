@@ -1471,13 +1471,20 @@ class BehaviorService:
 
         results.sort(key=lambda x: -float(x.get("total_on_seconds") or 0))
         grand = sum(float(r.get("total_on_seconds") or 0) for r in results)
-        return {
+        data_truncated = any(bool(r.get("data_truncated")) for r in results)
+        out: Dict[str, Any] = {
             "window": _window_meta(tr),
             "device_count": len(results),
             "total_on_seconds": round(grand, 1),
             "total_on_human": fmt_duration(grand),
             "devices": results,
+            # 链主 2026-11-30 判据②：未读全必须显式，⛔ `ok:true` ＋静默低估。
+            "data_truncated": data_truncated,
         }
+        if data_truncated:
+            out["notice"] = ("数据未读全：分层扫描配额截断，合计时长/次数可能偏低；"
+                             "缩小窗口（days）或按 entity_id 逐个查可提高完整度")
+        return out
 
     def _device_usage_one(self, eid: str, tr: Any, start_ts: float, window_end_ts: float,
                           window_start: datetime, window_end: datetime,
@@ -1485,23 +1492,22 @@ class BehaviorService:
                           include_timeline: bool, fmt_duration: Any,
                           is_device_on: Any) -> Dict[str, Any]:
         """单个设备的用量计算。"""
-        from .models import TimeRange
-
         # 1) 窗口前最后一条事件：决定进入窗口时是否已开
-        # 与 legacy 一致：查询所有历史（用 365 天大窗口近似），取最后一条
+        # 2026-11-30：改为单行索引查询（`repo.last_event_before`）。旧实现是
+        # 「365 天大窗口 + 分层扫描」：每设备 366 天 × 24 格（21 个设备 ≈ 7,700 条
+        # 语句，现网实测 8.1–10.2s），而且那个窗口的配额（日 81／小时 3）必然截断、
+        # 日志刷「未读全」——语义上这里只要**一行**。
         prior_event = None
         try:
-            prior_start = house_dt(start_ts - 365 * 86400)
-            prior_tr = TimeRange(prior_start, window_start, "prior")
-            prior_rows = self.repo.load_events(
-                prior_tr, entity_ids=[eid])
-            if prior_rows:
-                prior_event = prior_rows[-1]  # 最后一条 = 最新的
+            prior_event = self.repo.last_event_before(tr, eid)
         except Exception:
             prior_event = None
 
         # 2) 窗口内事件
         rows = self.repo.load_events(tr, entity_ids=[eid])
+        # 分层扫描的截断位（线程局部，紧跟本次 load_events 读）。必须对外显式，
+        # ⛔ 让「只读到一部分」冒充完整结果（链主 2026-11-30 判据②）。
+        data_truncated = bool(getattr(self.repo, "last_scan_truncated", False))
 
         # 3) 状态配对
         def _is_on(state: Any) -> bool:
@@ -1510,7 +1516,14 @@ class BehaviorService:
         segments: List[Dict[str, Any]] = []
         cur_start: Optional[float] = None
         prior_was_on = bool(prior_event is not None and _is_on(getattr(prior_event, "state", "")))
-        if prior_was_on:
+        prior_ts = float(getattr(prior_event, "ts", 0) or 0) if prior_event is not None else 0.0
+        prior_age = max(0.0, start_ts - prior_ts) if prior_ts > 0 else None
+        thr_h = float(getattr(self.config, "usage_stale_prior_hours", 24) or 24)
+        # 与 §九十八（legacy `_prior_meta`）同一口径：prior 陈旧时⛔ 外推整窗。
+        # 家庭设备事件稀疏（空调 35 条/月），4 天/11 天前的 on 被当成「一直开着」
+        # 会把 48h 窗口算成 1 次会话 48h——设备离线/事件缺失下这是假读数。
+        stale_prior = bool(prior_was_on and prior_age is not None and prior_age > thr_h * 3600)
+        if prior_was_on and not stale_prior:
             cur_start = start_ts
 
         on_count = off_count = 0
@@ -1583,13 +1596,27 @@ class BehaviorService:
             "duty_cycle_percent": round(total / span_seconds * 100, 1),
             "by_day_seconds": by_day,
             "raw_event_count": len(rows),
+            # 2026-11-30：prior 溯源（陈旧 prior ⛔ 外推整窗）＋分层扫描截断位。
+            # 三键必须逐设备可见，否则上层只能拿到一个「看起来完整」的合计。
+            "prior_ts": house_dt(prior_ts).isoformat(sep="T") if prior_ts > 0 else None,
+            "prior_age_seconds": round(prior_age, 1) if prior_age is not None else None,
+            "stale_prior": stale_prior,
+            "data_truncated": data_truncated,
         }
         if include_timeline:
             out["timeline"] = timeline[:200]
         # 审计修复（BUG-2）：零事件实体标 no_data，不再反推「一直开着」
+        if stale_prior:
+            out["notice"] = (
+                f"不外推整窗：窗口起点前最后一次事件已在 {(prior_age or 0) / 3600:.1f} "
+                f"小时前（阈值 {thr_h:g}h）；窗口内无事件时累计为 0"
+                "（设备离线/事件缺失常见）")
         if not rows:
             out["no_data"] = True
-            out["notice"] = "该实体在窗口内没有任何事件，可能未被采集或一直未变化"
+            # 两条都成立时合并成一句：陈旧 prior 的原因不能被「窗口内没事件」盖掉
+            # （否则 summary 只剩"没采集到"，看不出这里曾把整窗算成 48h 的那个坑）。
+            _nodata = "该实体在窗口内没有任何事件，可能未被采集或一直未变化"
+            out["notice"] = (out["notice"] + "；" + _nodata) if out.get("notice") else _nodata
         elif not segments and not durations:
             out["notice"] = "窗口内有事件但无有效开启段（可能全部为遥测/状态变化）"
         return out

@@ -45,6 +45,17 @@ class FakeRepository:
         out.sort(key=lambda e: e.ts)
         return out
 
+    def last_event_before(self, tr: Any, entity_id: str) -> Any:
+        """窗口起点前最后一条事件（与 StoreRepository.last_event_before 同语义）。"""
+        rows = [ev for ev in self._events.get(entity_id, []) if ev["ts"] < tr.start_ts]
+        if not rows:
+            return None
+        ev = max(rows, key=lambda e: e["ts"])
+        return SimpleNamespace(
+            ts=ev["ts"], entity_id=entity_id, state=ev.get("state", ""),
+            friendly_name=ev.get("friendly_name", ""), room=ev.get("room", ""),
+            domain=ev.get("domain", ""), unit="", attributes={})
+
 
 class FakeResolver:
     def resolve(self, **kwargs):
