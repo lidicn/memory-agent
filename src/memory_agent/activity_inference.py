@@ -447,9 +447,15 @@ class ActivityInferenceService:
         }
 
     def status_snapshot_path(self) -> str:
-        """状态快照落盘路径：与主库同目录的 ``activity_status.json``。"""
+        """状态快照落盘路径：与主库同目录的 ``activity_status.json``。
+
+        ⛔ 没有库路径时**不落盘**：否则会写进进程 cwd（测试/开发机会在仓库根留下
+        `activity_status.json` 垃圾文件）。
+        """
         db_path = str(getattr(self.store, "db_path", "") or "")
-        folder = os.path.dirname(db_path) if db_path else "."
+        if not db_path:
+            return ""
+        folder = os.path.dirname(db_path)
         return os.path.join(folder or ".", "activity_status.json")
 
     def _write_status_snapshot(self) -> None:
@@ -462,6 +468,8 @@ class ActivityInferenceService:
         if not getattr(self.config, "activity_status_snapshot", True):
             return
         path = self.status_snapshot_path()
+        if not path:
+            return
         tmp = path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
