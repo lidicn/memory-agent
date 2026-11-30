@@ -162,7 +162,10 @@ def test_host_script_wires_the_pruner_after_the_backup(tmp_path):
         sh = fh.read()
 
     assert "prune_update_backups.py" in sh, "host_update.sh 不再调用回收脚本 ⇒ 143 MB 那种增长会复发"
-    call_idx = sh.index('python3 "$PRUNER"')
+    # 解释器变量名可漂（2026-11-30 加 CI 门禁时 `python3` 改成 `"$PY"`），钉的是接线本身。
+    call = re.search(r'^\s*"?\$PY"?\s+"\$PRUNER"', sh, re.M)
+    assert call is not None, "取不到 `\"$PY\" \"$PRUNER\"` 调用点（回收器接线断了）"
+    call_idx = call.start()
     backup_idx = sh.index('tar czf "$BACKUP"')
     assert call_idx > backup_idx, "回收必须排在备份创建之后"
     assert 'PRUNER="$REPO_DIR/scripts/prune_update_backups.py"' in sh[:call_idx], "调用点要用仓库内那份脚本，⛔ 依赖 PATH"
