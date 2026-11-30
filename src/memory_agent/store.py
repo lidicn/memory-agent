@@ -6,7 +6,11 @@
 * WAL 模式，读写不互斥，采集期间 WebUI 仍可正常查询。
 * **所有方法均为同步实现**，调用方负责用 ``asyncio.to_thread`` 包裹，
   避免阻塞事件循环（这是采集不把 WebUI 卡死的前提）。
-* 单连接 + ``RLock`` 保护，``check_same_thread=False`` 以适配线程池。
+* 单写连接 + ``RLock`` 保护，``check_same_thread=False`` 以适配线程池。
+* **读路径可用独立的只读连接**（`mode=ro`，2026-11-30 C 方案）：WAL 下读者不挡写者，
+  长查询（audit 逐页取数、30 天数据质量扫描）不再持业务锁。本线程若已在写事务区
+  （``_db()``/``transaction()``/直接 ``with self._lock``）则退回共享连接，保证能看见
+  自己尚未提交的写——判据见 ``_TrackedRLock.held_by_current_thread``。
 * 事件主键为 ``sha1(entity_id|原始时间戳)``，配合 ``INSERT OR REPLACE``
   保证重复回填同一区间完全幂等。
 """
@@ -110,7 +114,11 @@ CREATE INDEX IF NOT EXISTS idx_events_room_ts   ON events(room, ts);
 -- 同一个库实测降到 0.45s（26×），写入侧 5000 行前后差值在噪声内。
 -- 取代旧的 idx_events_entity_ts：它的两列是本索引的严格前缀，同时保留即纯写放大。
 CREATE INDEX IF NOT EXISTS idx_events_entity_cover ON events(entity_id, ts, room, domain);
-CREATE INDEX IF NOT EXISTS idx_events_ts        ON events(ts);
+-- 2026-11-30（A 方案）：游标分页的索引。`ORDER BY ts, id` 要整段吃索引，否则
+-- SQLite 只能对每页结果做全量排序（实测 42k 行 14.6s vs 2.7s）；把 `domain` 收进
+-- 索引尾部，`exclude_domains`（遥测域占 91%）在索引上就能滤掉，不必逐行回表。
+-- 它是旧的 idx_events_ts 的严格超集，迁移里确认建好后删旧索引（见 init_schema）。
+CREATE INDEX IF NOT EXISTS idx_events_ts_id_domain ON events(ts, id, domain);
 
 -- Agent 记忆（参与式写回向量库）：元数据权威源，chroma 仅存标量镜像
 CREATE TABLE IF NOT EXISTS agent_memories (
@@ -581,6 +589,51 @@ class StoreBusy(RuntimeError):
     """
 
 
+class _TrackedRLock:
+    """可重入业务锁 + 「本线程正持锁」记账（2026-11-30 C 方案的地基）。
+
+    读路径要回答一个语义问题：**这条 SELECT 会不会看不见本线程尚未提交的写？**
+    答案只在「本线程正持有业务锁」时是「会」（写方法都在锁区内 execute/commit）。
+    把持有深度记进线程本地变量，``Store._read_conn`` 才能安全地绕开共享连接：
+
+    * 本线程持锁（写事务区 / ``with self._lock`` 内部）⇒ 用共享连接，看得见未提交写；
+    * 本线程不持锁 ⇒ 用只读连接，⛔ 不去抢写路径的业务锁（长读不再拖住写）。
+
+    ``Store._lock`` 被用例替换（计数锁/桩锁）时没有这个方法，``_read_conn`` 按
+    「不认识」处理并退回共享连接——保守方向永远正确，只是慢一点。
+    """
+
+    __slots__ = ("_lock", "_tls")
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._tls = threading.local()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if timeout is None or timeout < 0:
+            ok = self._lock.acquire(blocking)
+        else:
+            ok = self._lock.acquire(blocking, timeout)
+        if ok:
+            self._tls.depth = getattr(self._tls, "depth", 0) + 1
+        return ok
+
+    def release(self) -> None:
+        self._lock.release()
+        self._tls.depth = getattr(self._tls, "depth", 1) - 1
+
+    def __enter__(self) -> "_TrackedRLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        self.release()
+        return False
+
+    def held_by_current_thread(self) -> bool:
+        return getattr(self._tls, "depth", 0) > 0
+
+
 class Store:
     """行为事件与采集任务的统一存储。"""
 
@@ -653,10 +706,17 @@ class Store:
         # 自查发现：BackupManager 把快照写到 backup_dir/ma-<date>.db，而恢复逻辑原先只找
         # db_path + ".bak*"，两边永不相交 → 损坏时"自动恢复"永远空跑。现在两处都找。
         self.backup_dir = backup_dir or ""
-        self._lock = threading.RLock()
+        self._lock = _TrackedRLock()
         self._lock_holder: dict | None = None   # 持锁溯源：{"where":..., "since": monotonic()}
         self._conn: sqlite3.Connection | None = None
         self._closed = False  # D13: close() 后置 True，阻止关停后静默重连
+        # 读路径只读连接（C 方案）：每线程一枚、线程内复用；代际号用于库文件被
+        # 隔离/恢复替换后让各线程的旧句柄失效（见 `_close_read_conns`）。
+        self._ro_local = threading.local()
+        self._ro_conns: list[sqlite3.Connection] = []
+        self._ro_guard = threading.Lock()
+        self._ro_gen = 0
+        self._ro_disabled = False  # 只读连接打不开一次就不再重试（降级到业务锁）
 
     # -- 连接与建表 --------------------------------------------------------
 
@@ -680,6 +740,103 @@ class Store:
             conn.execute("PRAGMA foreign_keys=ON")
             self._conn = conn
             return conn
+
+    # -- 读路径：只读连接（C 方案）------------------------------------------
+
+    def _ro_uri(self) -> str | None:
+        """把 ``db_path`` 换成 SQLite 的只读 URI；不可用时返回 None（走共享连接）。"""
+        path = (self.db_path or "").strip()
+        if not path or path == ":memory:" or path.startswith("file:"):
+            return None
+        if not os.path.isabs(path):
+            # 相对路径随 cwd 漂移，句柄与主连接可能不是同一个文件 ⇒ 不冒险
+            return None
+        from pathlib import Path
+        try:
+            return Path(path).resolve().as_uri() + "?mode=ro"
+        except (OSError, ValueError):
+            return None
+
+    def _read_conn(self) -> sqlite3.Connection | None:
+        """取本线程的只读连接；**返回 None 表示调用方必须退回共享连接＋业务锁**。
+
+        三条退回条件（都是保守方向，⛔ 影响正确性）：
+        1. 本线程正持有业务锁——写事务区里读共享连接，才能看见自己未提交的写；
+        2. 库是 ``:memory:``/相对路径/URI（只读句柄与主连接可能不是同一文件）；
+        3. 只读连接打不开（文件被替换、权限、旧 SQLite）——打不开一次就永久降级，
+           并把原因落日志（⛔ 静默退回慢路径，不然线上又变成「谁把锁吃了」无据可查）。
+        """
+        held = getattr(self._lock, "held_by_current_thread", None)
+        if held is None:
+            return None                    # 锁被替换/不认识 ⇒ 共享连接（保守）
+        try:
+            if held():
+                return None
+        except Exception:                  # noqa: BLE001 —— 记账坏了也不能把读打挂
+            return None
+        if self._closed or self._ro_disabled:
+            return None
+        tl = self._ro_local
+        if getattr(tl, "gen", None) == self._ro_gen:
+            conn = getattr(tl, "conn", None)
+            if conn is not None:
+                return conn
+        else:
+            old = getattr(tl, "conn", None)
+            if old is not None:            # 库文件被换过（隔离/恢复）⇒ 旧句柄作废
+                try:
+                    old.close()
+                except Exception as exc:   # noqa: BLE001 —— 句柄已失效，关不掉不影响换新
+                    logging.getLogger(__name__).debug(
+                        "[Store] 旧只读连接关闭失败（忽略）：%r", exc)
+            tl.conn = None
+        uri = self._ro_uri()
+        if uri is None:
+            return None
+        self.connect()                     # 确保文件/表已建立（首次读可能早于首写）
+        try:
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            conn.isolation_level = None    # 自动提交：每条 SELECT 拿最新已提交快照
+            conn.execute("PRAGMA query_only=1")
+            conn.execute("PRAGMA busy_timeout=5000")
+        except sqlite3.Error as exc:
+            self._ro_disabled = True
+            logging.getLogger(__name__).warning(
+                "[Store] 只读连接打不开（%s），读路径退回业务锁（长查询会重新持锁）",
+                exc,
+            )
+            return None
+        tl.conn = conn
+        tl.gen = self._ro_gen
+        with self._ro_guard:
+            self._ro_conns.append(conn)
+        return conn
+
+    def _close_read_conns(self) -> None:
+        """让所有线程的只读句柄失效（库文件将被隔离/恢复/关闭时调用）。"""
+        self._ro_gen += 1
+        with self._ro_guard:
+            conns, self._ro_conns = self._ro_conns, []
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception as exc:       # noqa: BLE001
+                logging.getLogger(__name__).warning(
+                    "[Store] 只读连接关闭失败（忽略）：%r", exc)
+
+    @contextmanager
+    def _read_db(self, where: str, lock_timeout: float | None = None):
+        """读路径的统一入口：优先只读连接，不可用才持业务锁用共享连接。
+
+        `lock_timeout` 只对退回分支生效（与 `_lock_read` 同语义：超时抛 StoreBusy）。
+        """
+        ro = self._read_conn()
+        if ro is not None:
+            yield ro
+            return
+        with self._lock_read(where, lock_timeout):
+            yield self.connect()
 
     def checkpoint(self) -> None:
         """线程安全的 WAL checkpoint(TRUNCATE)，必须在业务锁内执行。
@@ -831,9 +988,11 @@ class Store:
         """Raw SQL query (read-only) for new insights framework compatibility.
 
         Returns rows as list of dicts. Used by insights.StoreRepository.
+        2026-11-30：走读路径 `_read_db`（只读连接；本线程在写事务区时自动退回共享
+        连接），长扫描不再持业务锁。
         """
-        with self._db() as conn:
-            cur = conn.execute(sql, params)
+        with self._read_db("Store.db_query") as ro:
+            cur = ro.execute(sql, params)
             cols = [d[0] for d in cur.description] if cur.description else []
             return [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
 
@@ -843,6 +1002,7 @@ class Store:
         ts = time.strftime("%Y%m%d-%H%M%S")
         quarantined = f"{self.db_path}.corrupt-{ts}"
         try:
+            self._close_read_conns()       # 只读句柄会钉住文件（Windows rename 必败）
             # B-03: 必须先 close 再置 None，否则 SQLite 文件句柄仍持有，Windows rename 必败
             if self._conn is not None:
                 try:
@@ -975,6 +1135,7 @@ class Store:
 
         logger.warning(f"Recovering from backup: {latest_bak}")
 
+        self._close_read_conns()           # 只读句柄会钉住旧文件（Windows 覆盖必败）
         conn = self.connect()
         conn.close()
         self._conn = None
@@ -1201,6 +1362,17 @@ class Store:
                 conn.execute("DROP INDEX IF EXISTS idx_events_entity_ts")
             except Exception as _exc:
                 print(f"[Store] events 实体覆盖索引迁移失败: {_exc}")
+            # 2026-11-30（A 方案）：游标分页索引 `(ts, id, domain)` 建好后，旧的
+            # `idx_events_ts` 是它的严格前缀（纯写放大）⇒ 删。顺序反了会让 ts 范围
+            # 查询短暂无索引可用，所以 CREATE 失败就保留旧的（try 里第二句不执行）。
+            try:
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_events_ts_id_domain "
+                    "ON events(ts, id, domain)"
+                )
+                conn.execute("DROP INDEX IF EXISTS idx_events_ts")
+            except Exception as _exc:
+                print(f"[Store] events 游标分页索引迁移失败: {_exc}")
             # TV端 FaceID 上报：client 字段标识调用方（xiaotiancai/mytv/...）
             try:
                 conn.execute(
@@ -2205,6 +2377,7 @@ class Store:
 
     def close(self) -> None:
         with self._lock:
+            self._close_read_conns()       # 只读句柄先失效，再关共享连接
             if self._conn is not None:
                 conn = self._conn
                 self._conn = None
@@ -4309,18 +4482,46 @@ class Store:
         order: str = "asc",
         states: list[str] | None = None,
         exclude_domains: list[str] | None = None,
+        *,
+        keyset: bool = False,
+        cursor: tuple[str, str] | None = None,
     ) -> list[dict]:
+        """按窗口/过滤条件取事件。
+
+        ``keyset=True`` 走**游标分页**：全程 ``ORDER BY ts, id``，下一页从
+        ``cursor=(上页末行 ts, id)`` 之后（``asc``）/之前（``desc``）接着取，
+        ⛔ 再用 OFFSET。2026-11-30（A 方案）：OFFSET 的第 N 页要把前 N 页的行重新
+        扫一遍再丢掉——现网 1M 事件、14 天窗口 42k 行为行＝9 页，一次 audit 因此
+        拖到 24s；keyset 每页都是索引上的「定位＋限量读」，页耗时与页号无关。
+        读连接走 `_read_db`（只读连接，长读不再持业务锁；见 `_read_conn`）。
+        """
+        desc = str(order).lower() == "desc"
         where, args = self._filter_sql(
             start, end, rooms, entities, domains, person, states, exclude_domains
         )
-        sql = f"SELECT * FROM events WHERE 1=1 {where}"
-        sql += f" ORDER BY ts {'DESC' if str(order).lower() == 'desc' else 'ASC'}"
-        sql += " LIMIT ? OFFSET ?"
-        args = [*args, max(1, min(int(limit), 5000)), max(0, int(offset))]
+        page_limit = max(1, min(int(limit), 5000))
+        if keyset:
+            if cursor:
+                cts, cid = cursor
+                # 先 range-seek 到 cursor 的 ts（吃 ts 索引），再在同一秒内按 id 去重；
+                # (ts,id) 是**排他**游标，等价于旧 OFFSET 分页的「下一页」。
+                if desc:
+                    where += " AND ts <= ? AND (ts < ? OR id < ?)"
+                else:
+                    where += " AND ts >= ? AND (ts > ? OR id > ?)"
+                args = [*args, cts, cts, cid]
+            direction = "DESC" if desc else "ASC"
+            sql = (f"SELECT * FROM events WHERE 1=1 {where}"
+                   f" ORDER BY ts {direction}, id {direction} LIMIT ?")
+            args = [*args, page_limit]
+        else:
+            sql = f"SELECT * FROM events WHERE 1=1 {where}"
+            sql += f" ORDER BY ts {'DESC' if desc else 'ASC'}"
+            sql += " LIMIT ? OFFSET ?"
+            args = [*args, page_limit, max(0, int(offset))]
 
-        conn = self.connect()
-        with self._lock:
-            cur = conn.execute(sql, args)
+        with self._read_db("Store.query_events") as ro:
+            cur = ro.execute(sql, args)
             return [dict(r) for r in cur.fetchall()]
 
     def count_events(
@@ -4338,10 +4539,9 @@ class Store:
         where, args = self._filter_sql(
             start, end, rooms, entities, domains, person, states, exclude_domains, exclude_entities
         )
-        conn = self.connect()
-        with self._lock:
+        with self._read_db("Store.count_events") as ro:
             return int(
-                conn.execute(
+                ro.execute(
                     f"SELECT COUNT(*) FROM events WHERE 1=1 {where}", args
                 ).fetchone()[0]
             )

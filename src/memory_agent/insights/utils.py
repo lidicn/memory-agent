@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from datetime import datetime, timedelta
@@ -763,18 +764,27 @@ GENERIC_ROOM_WORDS: frozenset[str] = frozenset({"房间", "卧室", "屋子", "�
 
 
 
-def iter_all_events(
-    query_func,
-    start_iso: str,
-    end_iso: str,
-    max_rows: int = 60000,
-    **kw,
-) -> list[dict]:
-    """分页拉取窗口内全部事件。
+def _supports_keyset(query_func) -> bool:
+    """query_func 是否显式声明了 ``keyset`` + ``cursor`` 形参（A 方案的接入口）。
 
-    从旧版 InsightsService._iter_all_events 迁移而来。
-    query_func: 可调用对象，签名为 (start_iso, end_iso, limit=, offset=, **kw) -> list[dict]
+    只认显式形参，⛔ 用 ``**kw`` 兜底探测：桩函数会静默吞掉 `cursor` 而每一页都返回
+    同一批行（重复/超量，且不报错）。显式声明才说明它真的实现了游标分页。
     """
+    try:
+        params = inspect.signature(query_func).parameters
+    except (TypeError, ValueError):     # C 扩展/内置可调用对象拿不到签名
+        return False
+    for name in ("keyset", "cursor"):
+        p = params.get(name)
+        if p is None or p.kind in (inspect.Parameter.VAR_POSITIONAL,
+                                   inspect.Parameter.VAR_KEYWORD):
+            return False
+    return True
+
+
+def _iter_all_events_offset(query_func, start_iso: str, end_iso: str,
+                            max_rows: int, **kw) -> list[dict]:
+    """旧实现的 OFFSET 分页（仅作兼容：query_func 不支持游标时使用）。"""
     out: list[dict] = []
     page = 5000
     offset = 0
@@ -786,6 +796,47 @@ def iter_all_events(
         if len(rows) < page:
             break
         offset += page
+    return out[:max_rows]
+
+
+def iter_all_events(
+    query_func,
+    start_iso: str,
+    end_iso: str,
+    max_rows: int = 60000,
+    **kw,
+) -> list[dict]:
+    """分页拉取窗口内全部事件。
+
+    从旧版 InsightsService._iter_all_events 迁移而来。
+    query_func: 可调用对象，签名为 (start_iso, end_iso, limit=, **kw) -> list[dict]；
+    另支持 ``keyset=True`` + ``cursor=(ts, id)``（``store.query_events`` 已实现）。
+
+    2026-11-30（A 方案）：优先走 **keyset 游标分页**。旧实现 ``LIMIT 5000 OFFSET n``
+    的第 N 页要把前 N 页重新扫一遍再丢弃——现网 1M 事件、14 天窗口 42k 行为行＝9 页，
+    一次 audit 因此拖到 24s（且每页都持业务锁，单页可达分钟级）。keyset 每页都是
+    索引定位＋限量读，页耗时与页号无关；停止条件仍是「本页不足一页」与 ``max_rows``
+    封顶，行集与旧实现逐行相同。不支持游标的 query_func（测试桩/旧注入）退回 OFFSET。
+    """
+    if not _supports_keyset(query_func):
+        return _iter_all_events_offset(query_func, start_iso, end_iso, max_rows, **kw)
+
+    out: list[dict] = []
+    page = 5000
+    cursor: tuple[str, str] | None = None
+    while len(out) < max_rows:
+        rows = query_func(
+            start_iso, end_iso, limit=page, keyset=True, cursor=cursor, **kw
+        )
+        out.extend(rows)
+        if len(rows) < page:
+            break
+        last = rows[-1]
+        cts, cid = last.get("ts"), last.get("id")
+        if not cts or not cid:
+            # 拿不到游标就无法前进：整段退回 OFFSET 重取，⛔ 原地打转/静默截断。
+            return _iter_all_events_offset(query_func, start_iso, end_iso, max_rows, **kw)
+        cursor = (cts, cid)
     return out[:max_rows]
 
 

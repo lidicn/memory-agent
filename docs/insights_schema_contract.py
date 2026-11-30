@@ -46,7 +46,7 @@ DDL:
       attrs_json  TEXT                      -- 属性 JSON 字符串（可空）← 新框架之前误用的 "attributes" 实际是这个
   );
 
-关键索引：idx_events_day(day)、idx_events_room_ts(room, ts)、idx_events_entity_ts(entity_id, ts)、idx_events_ts(ts)
+关键索引：idx_events_day(day)、idx_events_room_ts(room, ts)、idx_events_entity_cover(entity_id, ts, room, domain)、idx_events_ts_id_domain(ts, id, domain)（2026-11-30 起取代 idx_events_ts：它是 ts 的严格超集，游标分页与 ts 范围查询共用）
 
 没有的列：没有 state 列（用 new_state）、没有 attributes 列（用 attrs_json）、没有 category 列（从 entity_id 推断）
 

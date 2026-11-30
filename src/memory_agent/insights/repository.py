@@ -279,13 +279,13 @@ class StoreRepository:
         为什么是真 `LIMIT` 而不是窗口函数：乙′ 明写"分层但不算窗口函数"，每个小时格
         自带 `LIMIT`，SQL 侧不必为当日全部行算排名。每格的过滤是 **ts 的半开区间**
         （`ts >= DTHH:00:00 AND ts < DT(HH+1):00:00`，并被窗口首尾那一截夹紧），这样它能走
-        `idx_events_ts`，一天的内部扫描量回到「一天一遍」量级；用 `substr(ts,12,2) = 'HH'`
+        `idx_events_ts_id_domain`，一天的内部扫描量回到「一天一遍」量级；用 `substr(ts,12,2) = 'HH'`
         走不了索引，一条语句就是「把当天扫 24 遍」——见 `_hour_bounds`。语句数仍是 1 条/天。
 
         为什么分支里**只**有这一段区间（不带 `day = ?`，也不带整窗 `ts BETWEEN`）：
         生产库同一天 24 格实测三种形状的耗时是 408ms / 6109ms / **18.5ms**，而三者取回的是
         同一批行——`day = ?` 让规划器选 `idx_events_day`（等于全天重扫 24 遍），整窗
-        `ts BETWEEN` 把 `idx_events_ts` 的范围撑回整个窗口。等价性的地基是
+        `ts BETWEEN` 把 `idx_events_ts_id_domain` 的范围撑回整个窗口。等价性的地基是
         `day == substr(ts,1,10)`：现网 1,010,348 行里不一致的有 **0** 行。
 
         **小时配额是"第一波的公平份额"，不是天花板**（见 `_scan_day`）：轮转分配先把
@@ -353,7 +353,7 @@ class StoreRepository:
 
             为什么值得为夹紧改形状：规划器在分支里看到 `day = ?` 就选了 `idx_events_day`
             （实测 408ms/天），看到整窗 `ts BETWEEN` 就把索引范围撑回整月（6109ms/天），
-            只留夹紧后的单段 ts 区间才走 `idx_events_ts`（18.5ms/天）——三者行集相同。
+            只留夹紧后的单段 ts 区间才走 `idx_events_ts_id_domain`（18.5ms/天）——三者行集相同。
             """
             lo = day_str + "T" + hh + ":00:00"
             if hh != "23":

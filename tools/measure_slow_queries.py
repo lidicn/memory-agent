@@ -9,23 +9,33 @@
 单例），所以 `docker exec` 也能跑；但请只在**只读**前提下用：默认不 persist、不写任何表。
 
 用法（容器内，执行方跑；Bot ⛔ 碰容器）：
-    docker exec memory-agent python /app/tools/measure_slow_queries.py --n 2
+    # ✅ 推荐：先在只读连接上做一份一致快照，量快照（现网主库零影响、任意时段可跑）
+    docker exec memory-agent python /app/tools/measure_slow_queries.py --n 2 --copy-db
+    # 低峰窗口直接量主库（必须先显式确认；白天跑会被工具拒绝）
+    docker exec memory-agent python /app/tools/measure_slow_queries.py --n 2 --allow-prod
     docker exec memory-agent python /app/tools/measure_slow_queries.py --n 2 --json
 
+2026-11-30 受挫记录（链主现场）：直接量主库时 audit 分段把 `_db` 持锁 **175.2s**，
+被按 PID 清理——量具本身也会拖生产。所以默认拒绝量活库主库。
+
 分段口径（每段都是**同一批数据**上真实调用，⛔ 估算）：
-    fetch   → `_iter_events`：`iter_all_events` 分页调用 `store.query_events`（每页 = 一次
-              全表扫描 + ORDER BY + OFFSET；audit 侧还会 `exclude_domains`）
+    fetch   → `_iter_events`：`iter_all_events` 分页调用 `store.query_events`
     prepare → `_prepare_events`：逐事件 `tags_of` + PIR 去抖
     match   → `_match_rule`：逐（规则×天）序列匹配
     rest    → 按天聚合/召回统计/去重（总量减去前三段）
-    lock_db → `store.query_events` 的累计耗时（= 真实持业务锁的时间），并给出调用次数
+    db_ms   → `store.query_events` 累计耗时；db_max_ms = 单次最长（2026-11-30 起读路径
+              走只读连接，这一列**不再等于持业务锁时间**，只作页耗时上限）
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
+import os
+import sqlite3
 import sys
+import tempfile
 import time
 import types
 from typing import Any
@@ -34,6 +44,36 @@ from typing import Any
 def _pkg(*parts):
     from pathlib import Path
     return str(Path(*parts))
+
+
+def _live_db_path(default: str = "/data/memory_agent.db") -> str:
+    """现网配置里的库路径（不构造 Store，只读配置）。"""
+    try:
+        from memory_agent.config import Config
+        return getattr(Config.load(), "db_path", "") or default
+    except Exception:  # noqa: BLE001 —— 配置坏了也不能让量具直接炸
+        return default
+
+
+def _copy_db(src: str, dst: str) -> float:
+    """用 SQLite 在线备份 API 从**只读连接**拷一份一致快照，返回耗时秒数。
+
+    备份读的是已提交快照（WAL 下不影响写者），拷完在对端建索引/统计全都不碰主库。
+    """
+    from pathlib import Path
+    uri = Path(src).resolve().as_uri() + "?mode=ro"
+    t0 = time.perf_counter()
+    src_conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+    try:
+        dst_conn = sqlite3.connect(dst)
+        try:
+            src_conn.backup(dst_conn)
+            dst_conn.execute("PRAGMA journal_mode=WAL")
+        finally:
+            dst_conn.close()
+    finally:
+        src_conn.close()
+    return time.perf_counter() - t0
 
 
 def _build(db_path: str = ""):
@@ -64,9 +104,16 @@ def _build(db_path: str = ""):
 
 
 def _wrap(obj, name: str, stats: dict, key: str):
-    """包住 obj.name 计时并把调用次数/累计毫秒记进 stats[key]。"""
+    """包住 obj.name 计时并把调用次数/累计毫秒记进 stats[key]。
+
+    ⚠️ 必须 `functools.wraps`：量具包装后 `query_events` 变成 `*a, **kw` 的普通函数，
+    `inspect.signature` 看不见 `cursor` 形参，`iter_all_events` 会判定「不支持游标」
+    退回 OFFSET——**量的就不是线上那条路了**（2026-11-30 实测：包装后 68.3s，
+    未包装 2.7s，差的正是 A 方案）。`wraps` 写入 `__wrapped__`，签名还原。
+    """
     original = getattr(obj, name)
 
+    @functools.wraps(original)
     def timed(*a, **kw):
         t0 = time.perf_counter()
         try:
@@ -170,30 +217,70 @@ def main(argv=None) -> int:
     ap.add_argument("--audit-days", type=int, default=14)
     ap.add_argument("--quality-days", type=int, default=30)
     ap.add_argument("--coverage-days", type=int, default=7)
-    ap.add_argument("--db", default="")
+    ap.add_argument("--db", default="", help="库路径（默认取配置里的现网库）")
+    ap.add_argument("--copy-db", nargs="?", const="", default=None, metavar="DEST",
+                    help="先做一致快照再量快照（DEST 省略则落到系统临时目录）")
+    ap.add_argument("--allow-prod", action="store_true",
+                    help="允许直接量现网主库（只应在低峰窗口用）")
+    ap.add_argument("--only", default="",
+                    help="只量其中几枚（逗号分隔：audit,data_quality,coverage；默认全量）")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
-    cfg, store, ins, act, rt = _build(args.db)
+    live = _live_db_path()
+    src = args.db or live
+    if not args.allow_prod and args.copy_db is None and os.path.abspath(src) == os.path.abspath(live):
+        print("拒绝：默认不在现网主库上跑长量具（2026-11-30 实测把 `_db` 持锁 175.2s）。\n"
+              "  候选：① --copy-db （只读连接做快照后量快照，任意时段可跑，推荐）\n"
+              "        ② --allow-prod （低峰窗口，显式确认直接量主库）",
+              file=sys.stderr)
+        return 2
+
+    provenance: dict[str, Any] = {"live_db": live, "measured_db": src, "copied": False}
+    if args.copy_db is not None:
+        dest = args.copy_db or os.path.join(
+            tempfile.gettempdir(), f"ma_measure_{int(time.time())}.db")
+        copy_s = _copy_db(src, dest)
+        provenance.update({"copied": True, "copy_dest": dest,
+                           "copy_seconds": round(copy_s, 1)})
+        src = dest
+        provenance["measured_db"] = src
+
+    cfg, store, ins, act, rt = _build(src)
     stats: dict[str, Any] = {}
     _wrap(act, "_iter_events", stats, "fetch")
     _wrap(act, "_prepare_events", stats, "prepare")
     _wrap(act, "_match_rule", stats, "match")
     _wrap(store, "query_events", stats, "db")
 
-    out = {
-        "db_ms_note": "db_ms = store.query_events 累计（≈真实持业务锁时间），db_max_ms = 单次最长",
-        "audit": _run_audit(act, store, args.audit_days, stats, max(1, args.n)),
-        "data_quality": _run_quality(ins, args.quality_days, max(1, args.n)),
-        "coverage": _run_coverage(ins, args.coverage_days, max(1, args.n)),
+    try:
+        provenance["db_bytes"] = os.path.getsize(src) if os.path.isfile(src) else None
+    except OSError:
+        provenance["db_bytes"] = None
+
+    only = {s.strip() for s in args.only.split(",") if s.strip()} or {
+        "audit", "data_quality", "coverage"}
+    out: dict[str, Any] = {
+        "provenance": provenance,
+        "db_ms_note": ("db_ms = store.query_events 累计耗时；db_max_ms = 单次最长。"
+                       "2026-11-30 起读路径走只读连接，这一列不再等于持业务锁时间"),
     }
+    if "audit" in only:
+        out["audit"] = _run_audit(act, store, args.audit_days, stats, max(1, args.n))
+    if "data_quality" in only:
+        out["data_quality"] = _run_quality(ins, args.quality_days, max(1, args.n))
+    if "coverage" in only:
+        out["coverage"] = _run_coverage(ins, args.coverage_days, max(1, args.n))
     store.close()
 
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
+    print(f"== provenance == {json.dumps(provenance, ensure_ascii=False)}")
     for name in ("audit", "data_quality", "coverage"):
+        if name not in out:
+            continue
         print(f"== {name} ==")
         for row in out[name]:
             print("  " + "  ".join(f"{k}={v}" for k, v in row.items()))
