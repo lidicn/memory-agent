@@ -100,8 +100,13 @@ def _build(db_path: str = ""):
     except Exception:  # noqa: BLE001 - 不可变配置就按原路径，命令行需自行对齐
         pass
     store = Store(path, tz_offset_hours=float(getattr(cfg, "tz_offset_hours", 8) or 8))
-    ins = InsightService(store, cfg)
-    rt = types.SimpleNamespace(config=cfg, store=store, insights=ins, semantic_dedup=None)
+    # 2026-11-30：先造 rt 再构造门面，并把它注进去。否则 `get_data_quality` 的
+    # agent_memory 那格会走 `get_runtime()` 把整个 runtime 冷启（chroma）——
+    # 量出来 106s 全是「建第二个 runtime」，不是产品耗时（真实主进程 158ms）。
+    rt = types.SimpleNamespace(config=cfg, store=store, insights=None,
+                               semantic_dedup=None)
+    ins = InsightService(store, cfg, rt=rt)
+    rt.insights = ins
     act = ActivityInferenceService(rt)
     return cfg, store, ins, act, rt
 
@@ -200,6 +205,7 @@ def _run_quality(ins, days: int, n: int) -> list[dict]:
             "total_ms": round(total, 1),
             "core_ms": round(core_ms[0], 1),
             "agent_memory_ms": round(mem_ms[0], 1),
+            "agent_memory_ok": (res.get("agent_memory") or {}).get("ok"),
             "rest_ms": round(max(0.0, total - core_ms[0] - mem_ms[0]), 1),
         })
     return rows
@@ -294,6 +300,13 @@ def main(argv=None) -> int:
         "db_ms_note": ("db_ms = store.query_events 累计耗时；db_max_ms = 单次最长。"
                        "2026-11-30 起读路径走只读连接，这一列不再等于持业务锁时间"),
     }
+    if provenance.get("copied"):
+        # 2026-11-30 现场：副本落在 NAS 数据盘（474MB 写 35s ≈ 13MB/s），
+        # data_quality 的整窗扫描（quality_counts/day_counts/entity_stats 各扫一遍）
+        # 会被冷读放大到分钟级——那是在量磁盘，不是在量代码。
+        out["copy_note"] = ("副本在数据盘上冷读很慢：data_quality 的整窗扫描会被放大，"
+                            "建议 audit 用副本、data_quality 在低峰直量主库"
+                            "（--allow-prod；读路径已是只读连接，不持业务锁）")
     if "audit" in only:
         out["audit"] = _run_audit(act, store, args.audit_days, stats, max(1, args.n))
     if "data_quality" in only:
@@ -310,6 +323,8 @@ def main(argv=None) -> int:
         return 0
 
     print(f"== provenance == {json.dumps(provenance, ensure_ascii=False)}")
+    if out.get("copy_note"):
+        print(f"== note == {out['copy_note']}")
     for name in ("audit", "data_quality", "coverage", "device_usage"):
         if name not in out:
             continue

@@ -145,6 +145,11 @@ def rule_horizon_minutes(rules: list[dict]) -> int:
 class ActivityInferenceService:
     """行为推断引擎（无 LLM，纯确定性规则；可在单测里用 fake runtime 驱动）。"""
 
+    #: 标签缓存的容量上限。键是 (entity_id, friendly_name)，家庭规模下不过几千；
+    #: 满了整表清空（廉价且不会无限长）——2026-11-30：14 天 42k 事件只对应几百个实体，
+    #: 逐事件重算 tags_of 是 prepare 18s 的主因（每个实体被重复算上百次）。
+    _TAG_CACHE_MAX = 4096
+
     def __init__(self, runtime: Any) -> None:
         self.rt = runtime
         self.config = runtime.config
@@ -153,6 +158,7 @@ class ActivityInferenceService:
         self.rules = list(DEFAULT_SEQUENCE_RULES)
         self._last: dict = {}
         self._snapshot_warned = False
+        self._tag_cache: dict[tuple[str, str], frozenset] = {}
 
     # ── 内部工具 ─────────────────────────────────────────────────────────
     def _friendly_names(self) -> dict[str, str]:
@@ -256,9 +262,20 @@ class ActivityInferenceService:
         会因输入口径不同而对不上（审计就失去意义）。
         """
         names = self._friendly_names()
+        cache = self._tag_cache
         for e in events:
-            e["tags"] = self._tags_of(
-                e.get("entity_id") or "", names.get(e.get("entity_id"), ""))
+            eid = e.get("entity_id") or ""
+            nm = names.get(eid, "")
+            key = (eid, nm)
+            tags = cache.get(key)
+            if tags is None:
+                # 2026-11-30（链主：prepare 18s）：tags 只由 (entity_id, friendly_name)
+                # 决定，逐事件重算是纯重复——14 天 42k 事件只对应几百个实体。
+                tags = frozenset(self._tags_of(eid, nm))
+                if len(cache) >= self._TAG_CACHE_MAX:
+                    cache.clear()
+                cache[key] = tags
+            e["tags"] = set(tags)   # 给调用方可变副本，⛔ 让规则层改到缓存本体
             # events 表用 new_state 表示「变更后状态」，统一成 state 供规则匹配
             e["state"] = e.get("new_state")
         return self._debounce(events, deb)

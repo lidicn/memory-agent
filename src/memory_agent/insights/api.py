@@ -165,7 +165,8 @@ class InsightService:
     """
 
     def __init__(self, store: Any = None, config: Optional[InsightConfig] = None,
-                 repository: Optional[BaseRepository] = None) -> None:
+                 repository: Optional[BaseRepository] = None,
+                 rt: Any = None) -> None:
         # 审计 P0-5：Phase 4 把门面切到本包后，legacy 上仍被生产代码调用的成员
         # 凭空消失（templates / activity_inference / mcp_server / llm_routes 共 11 个），
         # 且被 ``_degrade``、``hasattr`` + 空 ``set()`` 这类降级静默吞掉，
@@ -173,6 +174,10 @@ class InsightService:
         # 修复策略是**组合 + 显式转发**（不整体换回 legacy 门面：那会改掉
         # 本类 ~17 个共享公开方法的返回形状，而生产真正依赖的只有下面这张表）。
         self.store: Any = store
+        #: 2026-11-30：可选注入所属 runtime。给了就**只**用它（缺 agent_memory 时如实报
+        #: 不可用），⛔ 再回头 `get_runtime()` 建第二个 runtime——量具/独立进程里那样做
+        #: 会把「冷启 chroma 106s」记到 `get_data_quality` 头上（那不是产品耗时）。
+        self.rt: Any = rt
         self.raw_config = config  # legacy 读的是原始 app Config（rooms / tz_offset_hours / …）
         #: 实体目录加载状态。`_safe_entities()` 失败时仍返回空表（契约要求查询不外抛），
         #: 但状态会被记在这里，由 `/api/health` 的 `insights` 段如实暴露。
@@ -955,10 +960,17 @@ class InsightService:
     def _agent_memory_health(self) -> Dict[str, Any]:
         """agent 记忆镜像缺口那一块。判据形状取自 legacy 原形 `insights_legacy.get_data_quality`：
         拿不到就回 `{"ok": False, "error": …}`，不许整块缺席——"查不到"与"没有"是两种读数。
+
+        2026-11-30：只在**没注入 rt** 时才退回全局 `get_runtime()`。注入了就用注入的
+        （缺 agent_memory 就如实报）。否则量具进程里这一格会把整个 runtime 冷启
+        （含 chroma）算成 `get_data_quality` 的耗时——实测 106s vs 真实 158ms。
         """
         try:
-            from .utils import get_runtime
-            agent = getattr(get_runtime(), "agent_memory", None)
+            if self.rt is not None:
+                agent = getattr(self.rt, "agent_memory", None)
+            else:
+                from .utils import get_runtime
+                agent = getattr(get_runtime(), "agent_memory", None)
             if agent is None:
                 return {"ok": False, "error": "agent_memory 不可用"}
             return agent.health()
