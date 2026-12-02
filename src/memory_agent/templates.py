@@ -109,7 +109,8 @@ BUILTIN_INSIGHTS: list[BehaviorInsight] = [
         id="xbox_daily_usage",
         name="Xbox（HDMI 3）输入在位时长",
         description="统计电视 HDMI 3 输入源的**在位时长**；⛔ 不等于实际游戏时长"
-                    "（盒子待机/桌面/看片都算在位，2026-11-29 实测单日占用率 88.8%）",
+                    "（盒子待机/桌面/看片都算在位，2026-11-29 实测单日占用率 88.8%）"
+                    "；要真游戏时长用 xbox_game_time（in_game 口径）",
         category="media",
         entities=[
             EntityQuery(
@@ -143,6 +144,46 @@ BUILTIN_INSIGHTS: list[BehaviorInsight] = [
         default_days=2,
         interpretation="在 {window} 内，电视 HDMI 3 输入源在位约 {total_human}"
                        "（**输入源在位 ≠ 实际游戏时长**）。",
+        created_at=datetime.now().isoformat(),
+        updated_at=datetime.now().isoformat()
+    ),
+    BehaviorInsight(
+        id="xbox_game_time",
+        name="Xbox 游戏时长（in_game）",
+        description="统计 Xbox 主机**自报「正在游戏」**（binary_sensor in_game=on）的真实时长。"
+                    "这是真游戏口径：待机/桌面/看片时 in_game 应为 off；"
+                    "与「HDMI 3 输入在位」分开（后者含待机/桌面/看片，⛔ 当游戏时长会高估）",
+        category="media",
+        entities=[
+            EntityQuery(
+                # Xbox 主机 HA 集成暴露的「在游戏中」开关（客厅 ▸ GoluckyJupiter1）。
+                # 采集需在「数据采集 → 房间实体 → 客厅」里启用本实体，否则无事件可算。
+                entity_id="binary_sensor.ke_ting_goluckyjupiter1_in_game",
+                attribute="state",
+                pattern="equals",
+                value="on",
+                time_range="",
+                metric="duration"
+            )
+        ],
+        pattern="binary_sensor 的 in_game 为 on ⇒ 主机正在游戏中（设备自报，非输入源在位推断）",
+        confidence=0.95,
+        sample_days=14,
+        nr_condition="""
+// 查询条件：统计窗口内 in_game=on 的累计时长（真游戏时长）
+// 1. 取 binary_sensor.*_in_game 的状态序列
+// 2. 只计 state=on 的连续段（off 分段；in_game 缺失/unknown 不计）
+// 3. 陈旧 prior 不外推整窗（与 device_usage 同口径）
+""".strip(),
+        nr_action="""
+// 执行动作：
+// 方案 A：游戏时长统计/周报（口径＝in_game 在位，可称「游戏时长」）
+// 方案 B：单日超阈值提醒休息（文案可写「游戏」）
+// 方案 C：联动氛围（灯光/窗帘）——此判据代表真在玩，⛔ 再混用 HDMI3 在位
+""".strip(),
+        default_days=2,
+        interpretation="在 {window} 内，Xbox 实际游戏约 {total_human}"
+                       "（口径：主机自报 in_game=on；HDMI 3 输入在位另算，见 xbox_daily_usage）。",
         created_at=datetime.now().isoformat(),
         updated_at=datetime.now().isoformat()
     ),
