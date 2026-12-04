@@ -184,6 +184,19 @@ async def events_face(request: Request):
     device_ts = body.get("ts")
     client = (body.get("client") or "").strip()
     rt = runtime(request)
+    # 外部人脸观测（ArcFace 巡检等）：skip_vlm=true ⇒ 只写观测、⛔ 触发 VLM。
+    # 本地虹软识别是免费的（16ms/帧），不该为它烧 LLM 场景分析；直接落 behavior_events 供 faceid 洞察。
+    if bool(body.get("skip_vlm")):
+        camera = (body.get("camera")
+                  or (rt.vision.camera_for_room(room) or {}).get("stream", ""))
+        rec = {
+            "room": room, "camera_src": camera, "persons": persons,
+            "count": len(persons), "action": "arcface巡检", "trigger": trigger,
+            "device_ts": device_ts, "status": "ok", "client": client,
+        }
+        await asyncio.to_thread(rt.store.insert_behavior_event, rec)
+        return ok({"accepted": True, "skip_vlm": True, "count": len(persons)},
+                  status_code=202)
     # MA-24：record_face_event 同步写 behavior_events 并可能补认（store + 视觉链路）
     result = await asyncio.to_thread(
         rt.vision.record_face_event, room, persons, trigger, device_ts,

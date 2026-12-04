@@ -25,7 +25,9 @@ import time
 from dataclasses import dataclass
 
 _HEARTBEAT_TTL_S = 120.0         # 心跳超时阈值：超过即视为离线并剔除（TV端默认60s心跳，留2倍余量）
-_NODE_WEIGHTS = {"phone": 100, "tv": 20, "default": 10}
+# 节点权重：docker 版 ArcFace 为**主节点**（常开、算力稳），电视端为**副节点**（开机才在）。
+# 拓扑（2026-12-04 出资人定）：主 docker 200 > 手机 100 > 电视 20 > 默认 10。
+_NODE_WEIGHTS = {"docker": 200, "phone": 100, "tv": 20, "default": 10}
 
 
 @dataclass
@@ -133,7 +135,9 @@ class FaceNodeRegistry:
                 return None
 
             def _key(n: FaceNode):
+                # 主节点优先：先比权重（docker 主 200 > 电视副 20），同权重再按「同房间」优先。
+                # （2026-12-04 出资人定拓扑：docker 主 / 电视副 ⇒ 权重必须压过同房偏好）
                 same_room = 1 if (room and n.room and n.room == room) else 0
-                return (same_room, n.weight)
+                return (n.weight, same_room)
 
             return max(candidates, key=_key)
