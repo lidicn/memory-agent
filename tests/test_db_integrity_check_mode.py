@@ -72,6 +72,9 @@ def _fake_pragmas(store, verdicts):
         return _ConnProxy(real_connect())
 
     store.connect = connect
+    # 2026-12-05：check_and_recover 的完整性 PRAGMA 改走只读连接（_read_conn）以不持业务写锁，
+    # 这里一并 hook 它——让「健康库只跑一次 quick_check」的判据继续覆盖**真实路径**（⛔ 只测回退分支）。
+    store._read_conn = lambda: _ConnProxy(real_connect())
     return ran
 
 
