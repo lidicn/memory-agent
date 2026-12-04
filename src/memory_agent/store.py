@@ -1054,16 +1054,11 @@ class Store:
             """返回 None 表示 ok，否则返回问题描述。"""
             label = pragma.split()[-1]
             try:
-                # 2026-12-05：完整性检查改走**只读连接**（不持业务写锁）。
-                # 改前它落在 ``_db()`` 写锁区内：598MB 库的 quick_check 实测持锁 **546s**，
-                # 期间采集 ``create_job`` / 写事件全部撞锁超时（采集不稳、backfill 起不来的总根因）。
-                # 只读连接不可用（如 :memory: 桩）才退回原锁区，保持既有语义。
-                ro = self._read_conn()
-                if ro is not None:
-                    r = ro.execute(pragma).fetchone()
-                else:
-                    with self._db() as conn:
-                        r = conn.execute(pragma).fetchone()
+                # 2026-12-05：完整性检查改走 store 的读入口 `_read_db`——只读连接优先、**不持业务写锁**
+                # （改前落在 `_db()` 写锁区：598MB 库 quick_check 实测持锁 546s，期间采集/写入撞锁超时）。
+                # ⛔ 直接拿 `_read_conn()` 句柄在锁外 execute：会被 test_vma_r6 的「共享连接必须在锁区」静态门判红。
+                with self._read_db("Store.integrity_check") as conn:
+                    r = conn.execute(pragma).fetchone()
             except Exception as exc:  # noqa: BLE001
                 return f"{label} exception: {exc}"
             if r and r[0] == "ok":
