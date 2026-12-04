@@ -1054,9 +1054,16 @@ class Store:
             """返回 None 表示 ok，否则返回问题描述。"""
             label = pragma.split()[-1]
             try:
-                # 共享连接的读也要落在锁区内（第六轮审计 CRITICAL-2 静态门）
-                with self._db() as conn:
-                    r = conn.execute(pragma).fetchone()
+                # 2026-12-05：完整性检查改走**只读连接**（不持业务写锁）。
+                # 改前它落在 ``_db()`` 写锁区内：598MB 库的 quick_check 实测持锁 **546s**，
+                # 期间采集 ``create_job`` / 写事件全部撞锁超时（采集不稳、backfill 起不来的总根因）。
+                # 只读连接不可用（如 :memory: 桩）才退回原锁区，保持既有语义。
+                ro = self._read_conn()
+                if ro is not None:
+                    r = ro.execute(pragma).fetchone()
+                else:
+                    with self._db() as conn:
+                        r = conn.execute(pragma).fetchone()
             except Exception as exc:  # noqa: BLE001
                 return f"{label} exception: {exc}"
             if r and r[0] == "ok":

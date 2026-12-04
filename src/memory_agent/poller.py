@@ -585,7 +585,11 @@ class CollectService:
             if state.lower() in SKIP_STATES:
                 continue
             attrs = record.get("attributes") or {}
-            if prev_state is not None and state != prev_state:
+            # 首个有效状态也要记一条（old_state 取 prev，可能为 None/空前态）：
+            # now_playing 这类「除游戏名外全是 unknown/unavailable(SKIP)」的实体，若首条因
+            # prev_state is None 被跳过、后续同名又不算变化，就会**永远 0 事件**（2026-12-04 实测：
+            # HA 有 6 个游戏名点，MA 一条没记）。⛔ 不能只记「窗口内自比」的变化。
+            if state != prev_state:
                 raw_ts = record.get("last_changed") or record.get("last_updated")
                 dt = parse_ts(raw_ts, tz)
                 if dt is None:
