@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import datetime, timedelta
 from typing import Any, Iterable
@@ -358,8 +359,22 @@ class CollectService:
                     errors.extend(fetch_errors)
                     self._set_progress(source=source, elapsed=round(time.time() - started, 1))
 
+                    # 窗口起点前每实体的最后状态（补「跨采集轮次」的状态延续；否则首条变化被丢）
+                    priors: dict = {}
+                    try:
+                        priors = await asyncio.to_thread(
+                            self.store.prior_states_batch, entity_ids,
+                            w_start.strftime("%Y-%m-%dT%H:%M:%S"))
+                    except Exception:  # noqa: BLE001 - 补 prior 失败不影响本轮主流程
+                        priors = {}
                     for entity_id, records in (series or {}).items():
-                        events = self._events_from_series(room, entity_id, records)
+                        ps, pa_json = priors.get(entity_id, (None, "{}"))
+                        try:
+                            pa = json.loads(pa_json) if pa_json else {}
+                        except Exception:
+                            pa = {}
+                        events = self._events_from_series(
+                            room, entity_id, records, prev_state=ps, prev_attrs=pa)
                         for ev in events:
                             touched_days.add(ev["day"])
                         buffer.extend(events)
@@ -545,16 +560,23 @@ class CollectService:
     # ── 事件构造 ─────────────────────────────────────────────────────────
 
     def _events_from_series(
-        self, room: str, entity_id: str, records: list[dict]
+        self, room: str, entity_id: str, records: list[dict],
+        prev_state: str | None = None, prev_attrs: dict | None = None,
     ) -> list[dict]:
-        """把 HA 的状态序列差分为「状态变化事件」。"""
+        """把 HA 的状态序列差分为「状态变化事件」。
+
+        ``prev_state``/``prev_attrs``：**窗口起点前该实体的最后状态**（由 ``prior_states_batch``
+        取）。缺省 None 时维持旧行为（本窗口内自比）；给了就把它当首个 prev，**补回跨采集轮次
+        的状态延续**——否则「上轮末 on → 本轮首条 off」会被丢（2026-12-04 实测 in_game 漏过
+        一次 on→off、now_playing 漏掉游戏名）。
+        """
         if not records:
             return []
         tz = self.config.tz_offset_hours
         domain = entity_id.split(".")[0]
         events: list[dict] = []
-        prev_state: str | None = None
-        prev_attrs: dict = {}
+        prev_state = str(prev_state).strip() if prev_state is not None else None
+        prev_attrs: dict = prev_attrs if isinstance(prev_attrs, dict) else {}
 
         for record in records:
             if not isinstance(record, dict):

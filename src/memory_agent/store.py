@@ -4654,6 +4654,34 @@ class Store:
             cur = conn.execute(sql, args)
             return {r["entity_id"]: (r["last_ts"] or "") for r in cur.fetchall()}
 
+    def prior_states_batch(
+        self, entity_ids: list[str] | None, before_iso: str, lock_timeout: float | None = 3.0
+    ) -> dict[str, tuple[str, str]]:
+        """每个实体在 ``before_iso`` 之前**最后一条**事件的 ``(new_state, attrs_json)``。
+
+        用途（2026-12-04）：采集每轮差分 ``_events_from_series`` 的 ``prev_state`` 原先从
+        ``None`` 起，**没有把上一轮结束时的状态续上**——于是「上轮末 on → 本轮首条 off」这类
+        **跨采集轮次**的状态变化会被丢掉（实测 in_game 漏掉一次 on→off、now_playing 漏掉游戏名）。
+        采集时按窗口起点批量取一次 prior，交给差分做初始 prev，即可补回跨轮延续。
+        走只读连接（``_read_db``），不持业务写锁。
+        """
+        ids = [e for e in (entity_ids or []) if e]
+        if not ids:
+            return {}
+        ph = ",".join("?" * len(ids))
+        sql = (
+            "SELECT e.entity_id AS entity_id, e.new_state AS new_state, e.attrs_json AS attrs_json "
+            "FROM events e JOIN ("
+            "  SELECT entity_id AS eid, MAX(ts) AS mts FROM events "
+            f"  WHERE entity_id IN ({ph}) AND ts < ? GROUP BY entity_id"
+            ") m ON e.entity_id = m.eid AND e.ts = m.mts"
+        )
+        out: dict[str, tuple[str, str]] = {}
+        with self._read_db("Store.prior_states_batch", lock_timeout) as conn:
+            for r in conn.execute(sql, [*ids, before_iso]).fetchall():
+                out[r["entity_id"]] = (str(r["new_state"] or ""), r["attrs_json"] or "{}")
+        return out
+
     def list_excluded_entities(self, limit: int = 500) -> list[dict]:
         """NEW-P2-2：审计视图——因 domain 属于 TELEMETRY_DOMAINS 而被行为聚合排除的实体。
         运维可核对是否有设备被 HA 误配 domain（如插座报为 sensor）导致静默漏数。
