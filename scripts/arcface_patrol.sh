@@ -2,7 +2,7 @@
 # ArcFace 米家摄像头巡检（MA 维护，跑在 NAS 宿主；宿主机有 ffmpeg，MA 容器没有）
 #
 # 链路：go2rtc(RTSP 8554) 抓帧 -> ffmpeg 转 NV21 raw -> ArcFace /api/recognize_raw
-#       -> 人脸结果 -> MA /api/vision/events/face（skip_vlm=true，只写 behavior_events，不烧 VLM）
+#       -> 人脸结果 -> MA /api/events/face（skip_vlm=true，只写 behavior_events，不烧 VLM）
 #
 # cron 示例（每 2 分钟一轮；按需调）：
 #   */2 * * * * /vol1/1000/docker/memory-agent/scripts/arcface_patrol.sh >> /var/log/arcface_patrol.log 2>&1
