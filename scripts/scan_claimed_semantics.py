@@ -73,6 +73,12 @@ QB = "test_vma_qb_param_landing.py"
 B3 = "test_vma_phase2_batch3_shared_ruler.py"
 
 REGISTRY = {
+    # 2026-12-05 P0-1：add_member_face_feature 声明「幂等/递增」，配直调用例（幂等不涨版本、多模板聚合）。
+    ("store.py", "add_member_face_feature"): {
+        "claims": ["幂等", "递增"],
+        "cases": [("test_face_lib_multitemplate.py", "test_duplicate_no_growth"),
+                  ("test_face_lib_multitemplate.py", "test_multitemplate_add_and_get")],
+    },
     ("mcp_server.py", "save_skill"): {
         "claims": ["自增", "唯一真源"],
         "cases": [("test_rounds11_19_ma25_35_fixes.py", "test_save_skill_version_never_regresses")],
