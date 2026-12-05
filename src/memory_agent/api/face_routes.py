@@ -98,8 +98,13 @@ async def face_node_lib_get(request: Request):
     deny = _require_device(request)
     if deny:
         return deny
-    members = await asyncio.to_thread(runtime(request).store.get_face_lib)
-    return ok({"members": members})
+    since = 0
+    try:
+        since = int(request.query_params.get("since") or 0)
+    except (TypeError, ValueError):
+        since = 0
+    res = await asyncio.to_thread(runtime(request).store.get_face_lib, since)
+    return ok(res)
 
 
 async def face_node_lib_post(request: Request):
@@ -126,12 +131,14 @@ async def face_node_lib_post(request: Request):
             print(f"[face_node_lib] 设备端自动创建成员: {name} -> {member_id}")
     if not member_id:
         return error("需提供 member_id 或可识别的 name")
-    saved = await asyncio.to_thread(
-        rt.store.set_member_face_feature, member_id, face_feature
-    )
-    if not saved:
-        return error("成员不存在", 404)
-    return ok({"message": "人脸特征已回写", "member_id": member_id})
+    sdk_version = (body.get("sdk_version") or "arcsoft_3.0_android").strip()
+    node_id = (body.get("node_id") or "").strip()
+    res = await asyncio.to_thread(
+        rt.store.add_member_face_feature, member_id, face_feature, sdk_version, node_id)
+    if res.get("action") == "rejected":
+        return error(res.get("reason") or "特征被拒", 400)
+    return ok({"message": "人脸特征已回写", "member_id": member_id,
+               "action": res.get("action"), "version": res.get("version")})
 
 
 async def face_node_list(request: Request):
@@ -175,8 +182,13 @@ async def face_lib_get(request: Request):
     _, err = require_user(request)
     if err:
         return err
-    members = await asyncio.to_thread(runtime(request).store.get_face_lib)
-    return ok({"members": members})
+    since = 0
+    try:
+        since = int(request.query_params.get("since") or 0)
+    except (TypeError, ValueError):
+        since = 0
+    res = await asyncio.to_thread(runtime(request).store.get_face_lib, since)
+    return ok(res)
 
 
 async def face_lib_post(request: Request):
@@ -194,12 +206,14 @@ async def face_lib_post(request: Request):
     )
     if not member_id:
         return error("需提供 member_id 或可识别的 name")
-    saved = await asyncio.to_thread(
-        rt.store.set_member_face_feature, member_id, face_feature
-    )
-    if not saved:
-        return error("成员不存在", 404)
-    return ok({"message": "人脸特征已回写", "member_id": member_id})
+    sdk_version = (body.get("sdk_version") or "arcsoft_3.0_android").strip()
+    node_id = (body.get("node_id") or "").strip()
+    res = await asyncio.to_thread(
+        rt.store.add_member_face_feature, member_id, face_feature, sdk_version, node_id)
+    if res.get("action") == "rejected":
+        return error(res.get("reason") or "特征被拒", 400)
+    return ok({"message": "人脸特征已回写", "member_id": member_id,
+               "action": res.get("action"), "version": res.get("version")})
 
 
 ROUTES = [

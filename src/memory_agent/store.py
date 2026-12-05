@@ -234,6 +234,19 @@ CREATE TABLE IF NOT EXISTS member_devices (
     entity_id TEXT NOT NULL,
     PRIMARY KEY (member_id, entity_id)
 );
+-- 2026-12-05 P0-1：人脸特征多模板子表（MA 是唯一真源；每人最多 6 条模板，节点上行/下行共用）。
+-- members.face_feature 单列保留为「最新一条」镜像，兼容只读单字段的旧节点。
+CREATE TABLE IF NOT EXISTS member_face_features (
+    id           TEXT PRIMARY KEY,
+    member_id    TEXT NOT NULL,
+    feature      TEXT NOT NULL,
+    feature_hash TEXT NOT NULL,
+    sdk_version  TEXT NOT NULL,
+    source_node  TEXT DEFAULT '',
+    created_at   TEXT NOT NULL,
+    UNIQUE(member_id, sdk_version, feature_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_mff_member ON member_face_features(member_id);
 CREATE TABLE IF NOT EXISTS member_tags (
     id            TEXT PRIMARY KEY,
     member_id     TEXT NOT NULL,
@@ -1284,6 +1297,25 @@ class Store:
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
             )
+            # 2026-12-05 P0-1：把 members.face_feature 单列非空行迁进多模板子表（幂等 INSERT OR IGNORE）。
+            # members.face_feature 保留为「最新一条」镜像，兼容旧节点；回滚=忽略子表即可。
+            try:
+                import hashlib as _hl
+                _mig_rows = conn.execute(
+                    "SELECT id, face_feature FROM members "
+                    "WHERE face_feature IS NOT NULL AND face_feature != ''").fetchall()
+                _now = now_local(self.tz_offset_hours).isoformat()
+                for _r in _mig_rows:
+                    _feat = _r["face_feature"]
+                    _h = _hl.sha256(_feat.encode("utf-8")).hexdigest()
+                    conn.execute(
+                        "INSERT OR IGNORE INTO member_face_features"
+                        "(id,member_id,feature,feature_hash,sdk_version,source_node,created_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        ("mff_" + _h[:20], _r["id"], _feat, _h,
+                         "arcsoft_3.0_android", "migrated", _now))
+            except Exception as _exc:  # noqa: BLE001 - 迁移失败不阻断启动
+                print(f"[Store] member_face_features 迁移异常: {_exc}")
             # 增量迁移：已存在库补列（CREATE TABLE IF NOT EXISTS 不会改旧表）
             # v0.5 记忆统一入库：agent_memories 增加来源字段 source（缺省 'ma' 视为本服务原生）
             try:
@@ -4299,32 +4331,96 @@ class Store:
 
     # ── 人脸库中央集权（ArcSoft 特征，下行同步给节点 / 上行回写）────────────
 
-    def set_member_face_feature(self, member_id: str, face_feature: str) -> bool:
-        """写回某成员的 ArcSoft 特征（JSON 字符串，由节点上行）。空串表示清除。"""
+    #: 每人最多保留的虹软特征模板数（与节点 MAX_TEMPLATES_PER_PERSON 一致）
+    FACE_MAX_TEMPLATES = 6
+    #: MA 支持的特征 SDK 版本（虹软向量与 SDK 版本绑定，跨端必须同版本）
+    FACE_SDK_VERSIONS = ("arcsoft_3.0_android",)
+    FACE_FEATURE_LEN = 1032
+
+    def _face_lib_version_get(self, conn) -> int:
+        row = conn.execute("SELECT value FROM meta WHERE key='face_lib_version'").fetchone()
+        try:
+            return int(row["value"]) if row else 0
+        except Exception:
+            return 0
+
+    def _bump_face_lib_version(self, conn) -> int:
+        nv = self._face_lib_version_get(conn) + 1
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('face_lib_version', ?)", (str(nv),))
+        return nv
+
+    def add_member_face_feature(self, member_id: str, feature: str,
+                                sdk_version: str = "arcsoft_3.0_android",
+                                source_node: str = "") -> dict:
+        """上行一条人脸模板：幂等（同 feature_hash 不重复）、每人上限 6 条按 created_at 淘汰最旧、
+        version 单调递增。返回 {ok, action: created|appended|duplicate|rejected, member_id, version, reason}。"""
+        import hashlib
+        feature = (feature or "").strip()
+        sdk_version = (sdk_version or "arcsoft_3.0_android").strip()
+        if not feature:
+            return {"ok": False, "action": "rejected", "reason": "空特征"}
+        if sdk_version not in self.FACE_SDK_VERSIONS:
+            return {"ok": False, "action": "rejected", "reason": f"不支持的 sdk_version: {sdk_version}"}
+        h = hashlib.sha256(feature.encode("utf-8")).hexdigest()
+        with self.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM members WHERE id=?", (member_id,)).fetchone():
+                return {"ok": False, "action": "rejected", "reason": "成员不存在"}
+            dup = conn.execute(
+                "SELECT 1 FROM member_face_features WHERE member_id=? AND sdk_version=? AND feature_hash=?",
+                (member_id, sdk_version, h)).fetchone()
+            if dup:
+                return {"ok": True, "action": "duplicate", "member_id": member_id,
+                        "version": self._face_lib_version_get(conn)}
+            cnt = conn.execute("SELECT COUNT(*) c FROM member_face_features WHERE member_id=?",
+                               (member_id,)).fetchone()["c"]
+            action = "appended" if cnt > 0 else "created"
+            now = now_local(self.tz_offset_hours).isoformat()
+            conn.execute(
+                "INSERT INTO member_face_features(id,member_id,feature,feature_hash,sdk_version,source_node,created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                ("mff_" + h[:20], member_id, feature, h, sdk_version, source_node, now))
+            conn.execute("UPDATE members SET face_feature=?, updated_at=? WHERE id=?", (feature, now, member_id))
+            rows = conn.execute("SELECT id FROM member_face_features WHERE member_id=? ORDER BY created_at DESC",
+                                (member_id,)).fetchall()
+            for r in rows[self.FACE_MAX_TEMPLATES:]:
+                conn.execute("DELETE FROM member_face_features WHERE id=?", (r["id"],))
+            ver = self._bump_face_lib_version(conn)
+            return {"ok": True, "action": action, "member_id": member_id, "version": ver}
+
+    def set_member_face_feature(self, member_id: str, face_feature: str,
+                                sdk_version: str = "arcsoft_3.0_android", source_node: str = "") -> bool:
+        """兼容旧接口：写一条模板（空串=清除该成员全部模板 + 镜像）。"""
+        if not face_feature:
+            with self.transaction() as conn:
+                conn.execute("DELETE FROM member_face_features WHERE member_id=?", (member_id,))
+                conn.execute("UPDATE members SET face_feature='', updated_at=? WHERE id=?",
+                             (now_local(self.tz_offset_hours).isoformat(), member_id))
+                self._bump_face_lib_version(conn)
+            return True
+        res = self.add_member_face_feature(member_id, face_feature, sdk_version, source_node)
+        return bool(res.get("ok")) and res.get("action") != "rejected"
+
+    def get_face_lib(self, since: int = 0) -> dict:
+        """节点下行：{version, sdk_version, feature_len, members:[{member_id,name,face_feature,updated_at,features:[...]}], deleted:[]}。
+        保留 members[].face_feature 单字段（最新一条）兼容只读单字段的旧节点。"""
         conn = self.connect()
         with self._lock:
-            cur = conn.execute(
-                "UPDATE members SET face_feature=?, updated_at=? WHERE id=?",
-                (face_feature or "", now_local(self.tz_offset_hours).isoformat(), member_id),
-            )
-            conn.commit()
-            return cur.rowcount > 0
-
-    def get_face_lib(self) -> list[dict]:
-        """返回已注册特征的成员清单，供节点下行同步。
-
-        每个元素：{member_id, name, face_feature}。face_feature 为节点上传的
-        JSON 字符串（ArcSoft 特征 blob / base64）。"""
-        conn = self.connect()
-        with self._lock:
-            rows = conn.execute(
-                "SELECT id, name, face_feature FROM members "
-                "WHERE face_feature IS NOT NULL AND face_feature != ''"
-            ).fetchall()
-        return [
-            {"member_id": r["id"], "name": r["name"], "face_feature": r["face_feature"]}
-            for r in rows
-        ]
+            ver = self._face_lib_version_get(conn)
+            mrows = conn.execute(
+                "SELECT id, name, face_feature, updated_at FROM members "
+                "WHERE face_feature IS NOT NULL AND face_feature != ''").fetchall()
+            members = []
+            for m in mrows:
+                feats = conn.execute(
+                    "SELECT feature, sdk_version, source_node, created_at FROM member_face_features "
+                    "WHERE member_id=? ORDER BY created_at DESC", (m["id"],)).fetchall()
+                members.append({
+                    "member_id": m["id"], "name": m["name"],
+                    "face_feature": m["face_feature"], "updated_at": m["updated_at"],
+                    "features": [dict(f) for f in feats],
+                })
+            return {"version": ver, "sdk_version": "arcsoft_3.0_android",
+                    "feature_len": self.FACE_FEATURE_LEN, "members": members, "deleted": []}
 
     def set_member_rooms(self, member_id: str, rooms: list[str]) -> None:
         conn = self.connect()
