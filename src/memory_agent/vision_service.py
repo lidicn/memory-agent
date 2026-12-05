@@ -674,8 +674,10 @@ class VisionService:
             return None
         min_conf = min_conf if min_conf is not None else float(self.config.face_min_conf or 0.6)
         timeout = float(self.config.face_node_timeout_s or 3.0)
-        node = reg.select_node(room)
+        node = reg.select_node(room, require_engine_ready=True)
         if node is None:
+            # 无在线且引擎就绪的节点：如实降级（上层走 VLM）。engine_ready=False 的节点不再被误选。
+            _logger.info("recognize_face: 无可用(engine_ready)Arcface 节点，降级 VLM（room=%s）", room)
             return None
         if isinstance(image, (bytes, bytearray)):
             payload_img = "data:image/jpeg;base64," + base64.b64encode(bytes(image)).decode()

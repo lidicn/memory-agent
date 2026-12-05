@@ -40,6 +40,10 @@ class FaceNode:
     last_heartbeat: float = 0.0
     registered_at: float = 0.0
     last_error: str = ""
+    # P0-5：节点上报的引擎/特征格式（选路时跳过 engine_ready=False 的节点）
+    engine_ready: bool = True
+    feature_sdk_version: str = ""
+    feature_len: int = 0
 
 
 class FaceNodeRegistry:
@@ -53,7 +57,8 @@ class FaceNodeRegistry:
     # ── 写 ────────────────────────────────────────────────────────────────
 
     def register(
-        self, node_id: str, node_type: str, url: str, room: str = ""
+        self, node_id: str, node_type: str, url: str, room: str = "",
+        engine_ready: bool = True, feature_sdk_version: str = "", feature_len: int = 0,
     ) -> dict:
         node_id = (node_id or "").strip()
         if not node_id or not url:
@@ -67,6 +72,9 @@ class FaceNodeRegistry:
                 node = FaceNode(
                     node_id=node_id, node_type=node_type, url=url, room=room,
                     weight=weight, last_heartbeat=now, registered_at=now,
+                    engine_ready=bool(engine_ready),
+                    feature_sdk_version=str(feature_sdk_version or ""),
+                    feature_len=int(feature_len or 0),
                 )
                 self._nodes[node_id] = node
             else:
@@ -77,7 +85,11 @@ class FaceNodeRegistry:
                 node.weight = weight
                 node.last_heartbeat = now
                 node.last_error = ""
-        return {"ok": True, "node_id": node_id, "node_type": node_type, "weight": weight}
+                node.engine_ready = bool(engine_ready)
+                node.feature_sdk_version = str(feature_sdk_version or "")
+                node.feature_len = int(feature_len or 0)
+        return {"ok": True, "node_id": node_id, "node_type": node_type, "weight": weight,
+                "engine_ready": bool(engine_ready)}
 
     def heartbeat(self, node_id: str) -> dict:
         node_id = (node_id or "").strip()
@@ -120,17 +132,25 @@ class FaceNodeRegistry:
                     "online": self._online(n),
                     "last_heartbeat_s_ago": round(time.monotonic() - n.last_heartbeat, 1),
                     "last_error": n.last_error,
+                    "engine_ready": n.engine_ready,
+                    "feature_sdk_version": n.feature_sdk_version,
+                    "feature_len": n.feature_len,
                 })
             # 在线优先，其次权重降序
             out.sort(key=lambda d: (not d["online"], -d["weight"]))
             return out
 
-    def select_node(self, room: str | None = None) -> FaceNode | None:
+    def select_node(self, room: str | None = None, require_engine_ready: bool = True) -> FaceNode | None:
         """选权重最高的在线节点；可选按 room 优先同房间节点。
 
-        无在线节点返回 None（上层降级 VLM）。"""
+        ``require_engine_ready=True``（默认）：**跳过 engine_ready=False 的节点**——手机/电视上报
+        引擎未就绪（如未配虹软 keys）时若照常选中，请求打过去必失败、MA 只会稳定降级 VLM。
+        无可用节点返回 None（上层降级 VLM）。"""
         with self._lock:
-            candidates = [n for n in self._nodes.values() if self._online(n)]
+            candidates = [
+                n for n in self._nodes.values()
+                if self._online(n) and (n.engine_ready or not require_engine_ready)
+            ]
             if not candidates:
                 return None
 

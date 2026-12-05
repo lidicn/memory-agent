@@ -4400,6 +4400,12 @@ class Store:
         res = self.add_member_face_feature(member_id, face_feature, sdk_version, source_node)
         return bool(res.get("ok")) and res.get("action") != "rejected"
 
+    def get_face_lib_version(self) -> int:
+        """人脸库当前版本号（心跳回报给节点，节点据此决定是否拉增量）。"""
+        conn = self.connect()
+        with self._lock:
+            return self._face_lib_version_get(conn)
+
     def get_face_lib(self, since: int = 0) -> dict:
         """节点下行：{version, sdk_version, feature_len, members:[{member_id,name,face_feature,updated_at,features:[...]}], deleted:[]}。
         保留 members[].face_feature 单字段（最新一条）兼容只读单字段的旧节点。"""

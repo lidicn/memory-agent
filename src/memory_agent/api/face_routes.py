@@ -72,7 +72,12 @@ async def face_node_register(request: Request):
     if _err:
         return error(f"节点 url 不被允许: {_err}")
     reg = runtime(request).face
-    res = reg.register(node_id, node_type, url, room)
+    res = reg.register(
+        node_id, node_type, url, room,
+        engine_ready=bool(body.get("engine_ready", True)),
+        feature_sdk_version=(body.get("feature_sdk_version") or "").strip(),
+        feature_len=int(body.get("feature_len") or 0),
+    )
     if not res.get("ok"):
         return error(res.get("error", "注册失败"))
     return ok({"message": f"节点已注册: {node_id}（{node_type}）", **res})
@@ -90,6 +95,10 @@ async def face_node_heartbeat(request: Request):
     res = runtime(request).face.heartbeat(node_id)
     if not res.get("ok"):
         return error(res.get("error", "心跳失败"))
+    try:
+        res["lib_version"] = await asyncio.to_thread(runtime(request).store.get_face_lib_version)
+    except Exception:  # noqa: BLE001 - 版本读不到不影响心跳
+        res["lib_version"] = 0
     return ok(res)
 
 
