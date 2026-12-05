@@ -120,6 +120,7 @@ class VisionService:
         self._last_vlm_usage: dict | None = None      # 最近一次 VLM 响应的 usage（可能无）
         self._last_cleanup_day: str = ""
         self._patrol_task: asyncio.Task | None = None
+        self._keepalive_task: asyncio.Task | None = None
 
     # ── 配置便捷访问 ──────────────────────────────────────────────────────
 
@@ -1286,6 +1287,34 @@ class VisionService:
 
     # ── 无 TV 房间巡检 ───────────────────────────────────────────────────
 
+    async def face_node_keepalive_loop(self) -> None:
+        """静态 Arcface 节点探活：每 20s 探一次 face_static_nodes 的 /api/health，可达就注册回池。
+        解决「MA 重启清空节点池、电视/手机 app 只心跳不重注册 ⇒ 节点随 MA 重启丢失」的自愈。"""
+        nodes = getattr(self.config, "face_static_nodes", []) or []
+        if not nodes or self.face is None:
+            return
+        print(f"[Vision] 人脸节点探活已启动（{len(nodes)} 个静态节点）")
+        while True:
+            for nd in nodes:
+                if not isinstance(nd, dict):
+                    continue
+                nid = str(nd.get("node_id") or "").strip()
+                url = str(nd.get("url") or "").strip()
+                if not nid or not url:
+                    continue
+                try:
+                    h = await asyncio.to_thread(
+                        lambda u=url: httpx.get(u.rstrip("/") + "/api/health", timeout=3.0).json())
+                    self.face.register(
+                        nid, str(nd.get("node_type") or "default"), url,
+                        str(nd.get("room") or ""),
+                        engine_ready=bool(h.get("engine_ready")),
+                        feature_sdk_version=str(nd.get("feature_sdk_version") or ""),
+                        feature_len=int(nd.get("feature_len") or 0))
+                except Exception:  # noqa: BLE001 - 不可达不注册（TTL 会掉），下轮再探
+                    pass
+            await asyncio.sleep(20)
+
     async def patrol_loop(self) -> None:
         """常驻巡检：每 vision_no_tv_interval_s 对所有 no_tv 摄像头跑一次识别。
 
@@ -1330,16 +1359,21 @@ class VisionService:
             self._patrol_task = task_registry.create(
                 self.patrol_loop(), name="vision.patrol"
             )
+        if self._keepalive_task is None or self._keepalive_task.done():
+            self._keepalive_task = task_registry.create(
+                self.face_node_keepalive_loop(), name="vision.face_node_keepalive"
+            )
 
     async def stop(self) -> None:
-        task = self._patrol_task
+        for _t in (self._patrol_task, self._keepalive_task):
+            if _t is not None:
+                _t.cancel()
+                try:
+                    await _t
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
         self._patrol_task = None
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
+        self._keepalive_task = None
 
     # ── 状态（设置页运行状态块）──────────────────────────────────────────
 

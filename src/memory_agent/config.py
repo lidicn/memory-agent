@@ -289,6 +289,17 @@ class Config:
     vlm_keep_conversation: bool = True
     # 摄像头注册表：[{room, stream, enabled, no_tv, light_gate, light_entities: []}]
     vision_cameras: List[dict] = field(default_factory=list)
+    # 静态 Arcface 节点：MA 启动 + 每 20s 探活（GET {url}/api/health），可达就注册回池。
+    # 解决「MA 重启清空节点池、电视/手机 app 只心跳不重注册 ⇒ 节点随 MA 重启丢失」的自愈问题。
+    # 生产节点地址（可被 config.json 覆盖）；docker=主(200)/phone(100)/tv=副(20)。
+    face_static_nodes: List[dict] = field(default_factory=lambda: [
+        {"node_id": "docker-arcface", "node_type": "docker",
+         "url": "http://192.168.2.200:18080", "room": ""},
+        {"node_id": "tv-livingroom", "node_type": "tv",
+         "url": "http://192.168.2.238:8080", "room": "客厅"},
+        {"node_id": "phone-mix-3", "node_type": "phone",
+         "url": "http://192.168.2.144:8080", "room": ""},
+    ])
     # 频率与门槛
     vision_cooldown_s: int = 60              # 同房间两次 VLM 最小间隔
     vision_max_per_hour: int = 20            # 每房间每小时硬上限
