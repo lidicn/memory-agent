@@ -27,6 +27,12 @@ def test_static_nodes_types_and_urls():
         assert n.get("url", "").startswith("http://")
 
 
+def test_face_node_timeout_default_tolerant():
+    """节点识别超时默认须够宽（≥8s），避免重启后 docker200 冷首帧 >3s 判降级。"""
+    c = Config()
+    assert float(c.face_node_timeout_s) >= 8.0
+
+
 def test_has_online_url_dedup():
     """同 url 已有 app 自注册在线节点时，静态兜底应判「已覆盖」跳过（防重复节点）。"""
     from memory_agent.face_node_registry import FaceNodeRegistry

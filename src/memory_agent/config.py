@@ -320,7 +320,9 @@ class Config:
 
     # ── 人脸识别节点池（ArcFace 可插拔，face_node_pool_plan）────────────────
     # memory-agent 持有节点注册表与统一识别路由；节点按权重选路，失败降级 VLM。
-    face_node_timeout_s: float = 3.0          # 转发到 Arcface 节点的调用超时（秒）
+    # 超时 8s：docker200 的 VIDEO 引擎首帧在 MA 刚重启、启动期 IO 争用下可能 >3s，
+    # 3s 会让「重启后第一次识别」偶发超时降级；热态实测 ~0.3s，8s 只兜冷启首帧。
+    face_node_timeout_s: float = 8.0          # 转发到 Arcface 节点的调用超时（秒）
     face_min_conf: float = 0.6               # 生物识别覆盖 VLM 外观匹配的最低置信度
 
     # ── 设备事件 feed（DCD 裁定 20261001-MA-service_token与设备事件feed §二）────
