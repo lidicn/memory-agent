@@ -28,10 +28,16 @@ const TPL = `
       <h2 class="text-xl font-semibold">家庭成员</h2>
       <p class="text-[12px] text-txt-3 mt-0.5">为每个家人建立生活习惯档案，AI 也会把发现的偏好写入这里</p>
     </div>
-    <button class="btn-primary btn-sm" @click="openCreate()">
-      <svg viewBox="0 0 24 24" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-      <span>添加成员</span>
-    </button>
+    <div class="flex items-center gap-2">
+      <button class="btn-ghost btn-sm" @click="openFaceLib()">
+        <svg viewBox="0 0 24 24" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7V5a1 1 0 011-1h2M17 4h2a1 1 0 011 1v2M20 17v2a1 1 0 01-1 1h-2M7 20H5a1 1 0 01-1-1v-2"/><circle cx="12" cy="10" r="2.2"/><path d="M8.5 16c.6-1.7 1.9-2.6 3.5-2.6s2.9.9 3.5 2.6"/></svg>
+        <span>人脸库</span>
+      </button>
+      <button class="btn-primary btn-sm" @click="openCreate()">
+        <svg viewBox="0 0 24 24" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        <span>添加成员</span>
+      </button>
+    </div>
   </div>
 
   <!-- 待归属人脸（orphan：节点有、MA 无归属）-->
@@ -449,6 +455,51 @@ const TPL = `
     </div>
   </div>
 </div>
+
+<!-- 人脸数据库管理弹窗 -->
+<div class="fixed inset-0 z-50 grid place-items-center" x-show="faceLibOpen" x-cloak>
+  <div class="absolute inset-0 bg-black/80" @click="faceLibOpen = false"></div>
+  <div class="relative card bg-ink-900 w-[560px] max-w-[94vw] max-h-[86vh] flex flex-col anim-in">
+    <div class="p-5 border-b border-white/10 flex items-center justify-between shrink-0">
+      <div>
+        <h3 class="font-semibold">人脸数据库</h3>
+        <p class="text-[11px] text-txt-3 mt-0.5">共 <span x-text="faceLib.feature_count||0"></span> 条模板 / <span x-text="faceLib.member_count||0"></span> 位成员 · 版本 v<span x-text="faceLib.version||0"></span></p>
+      </div>
+      <button class="icon-btn" @click="faceLibOpen = false" title="关闭">
+        <svg viewBox="0 0 24 24" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="flex-1 overflow-y-auto p-5 space-y-3">
+      <p x-show="faceLibLoading" class="text-xs text-txt-3 text-center py-6">加载中…</p>
+      <template x-for="m in (faceLib.members||[])" :key="m.member_id">
+        <div class="rounded-xl bg-white/5 p-3">
+          <div class="flex items-center justify-between gap-2">
+            <p class="text-sm font-medium truncate"><span x-text="m.name"></span> <span class="text-[11px] text-txt-3">· <span x-text="m.count"></span> 条</span></p>
+            <button class="text-[11px] text-danger hover:underline shrink-0" @click="clearMemberFaces(m)">清空</button>
+          </div>
+          <div class="mt-2 space-y-1.5">
+            <template x-for="f in (m.features||[])" :key="f.id">
+              <div class="flex items-center justify-between gap-2 text-[11px] bg-black/20 rounded-lg px-2.5 py-1.5">
+                <div class="min-w-0">
+                  <span class="text-txt-2 font-mono" x-text="(f.id||'').replace('mff_','')"></span>
+                  <span class="text-txt-3"> · <span x-text="f.sdk_version"></span> · <span x-text="f.feature_len"></span>B</span>
+                  <p class="text-txt-3 truncate" x-text="(f.source_node ? ('来源 ' + f.source_node + ' · ') : '') + (f.created_at||'')"></p>
+                </div>
+                <button class="icon-btn hover:!text-danger shrink-0" @click="removeFaceFeature(m, f)" title="删除这条模板">✕</button>
+              </div>
+            </template>
+            <p x-show="!(m.features||[]).length" class="text-[11px] text-txt-3">无模板</p>
+          </div>
+        </div>
+      </template>
+      <p x-show="!faceLibLoading && !(faceLib.members||[]).length" class="text-xs text-txt-3 text-center py-6">还没有任何人脸数据</p>
+      <p class="text-[10px] text-txt-3 leading-relaxed">删除只改 MA 的下发库；节点下次心跳拿到新版本后按增量同步。特征本体不在此展示。</p>
+    </div>
+    <div class="p-5 border-t border-white/10 flex justify-end bg-ink-900 shrink-0">
+      <button class="btn-ghost" @click="faceLibOpen = false">关闭</button>
+    </div>
+  </div>
+</div>
 `;
 
 export const membersPage = () => ({
@@ -457,6 +508,9 @@ export const membersPage = () => ({
   members: [],
   orphans: [],
   orphanOpen: false,
+  faceLibOpen: false,
+  faceLibLoading: false,
+  faceLib: { version: 0, member_count: 0, feature_count: 0, members: [] },
   roomsOptions: [],
   deviceOptions: [],
   deviceSearch: '',
@@ -923,6 +977,51 @@ export const membersPage = () => ({
         if (!this.orphans.length) this.orphanOpen = false;
       } catch (e) {
         this.$store.app.err(e.message || '归属失败');
+      }
+    },
+
+    async openFaceLib() {
+      this.faceLibOpen = true;
+      await this.loadFaceLib();
+    },
+
+    async loadFaceLib() {
+      this.faceLibLoading = true;
+      try {
+        const d = await api.faceFeatures();
+        this.faceLib = d || { version: 0, member_count: 0, feature_count: 0, members: [] };
+      } catch (e) {
+        this.$store.app.err(e.message || '加载人脸库失败');
+      } finally {
+        this.faceLibLoading = false;
+      }
+    },
+
+    async removeFaceFeature(m, f) {
+      const yes = await this.$store.app.ask(
+        '删除人脸模板', '删除「' + m.name + '」的一条人脸模板？删除后该特征不再下发给节点。', '删除');
+      if (!yes) return;
+      try {
+        await api.deleteFaceFeature(m.member_id, f.id);
+        this.$store.app.ok('已删除');
+        await this.loadFaceLib();
+        await this.load();
+      } catch (e) {
+        this.$store.app.err(e.message || '删除失败');
+      }
+    },
+
+    async clearMemberFaces(m) {
+      const yes = await this.$store.app.ask(
+        '清空人脸数据', '清空「' + m.name + '」的全部人脸模板？该成员将无法被摄像头识别。', '清空');
+      if (!yes) return;
+      try {
+        await api.clearFaceFeatures(m.member_id);
+        this.$store.app.ok('已清空');
+        await this.loadFaceLib();
+        await this.load();
+      } catch (e) {
+        this.$store.app.err(e.message || '清空失败');
       }
     },
     });

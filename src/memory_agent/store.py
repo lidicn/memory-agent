@@ -4551,6 +4551,67 @@ class Store:
         return {"ok": True, "action": action, "member_id": resolved_mid,
                 "had_feature": had_feature, "remaining": len(rest)}
 
+    def get_face_features_ui(self) -> dict:
+        """人脸数据库管理视图：按成员列模板元数据（id/sdk/来源/时间/长度），
+        **不含特征 blob 本体**。返回 {version, member_count, feature_count, members:[...]}。"""
+        conn = self.connect()
+        with self._lock:
+            ver = self._face_lib_version_get(conn)
+            mrows = conn.execute(
+                "SELECT id, name, updated_at FROM members "
+                "WHERE face_feature IS NOT NULL AND face_feature != '' ORDER BY name").fetchall()
+            members = []
+            total = 0
+            for m in mrows:
+                feats = conn.execute(
+                    "SELECT id, sdk_version, source_node, created_at, length(feature) AS feature_len "
+                    "FROM member_face_features WHERE member_id=? ORDER BY created_at DESC",
+                    (m["id"],)).fetchall()
+                total += len(feats)
+                members.append({
+                    "member_id": m["id"], "name": m["name"], "updated_at": m["updated_at"],
+                    "count": len(feats),
+                    "features": [dict(f) for f in feats],
+                })
+            return {"version": ver, "member_count": len(members),
+                    "feature_count": total, "members": members}
+
+    def _face_mirror_refresh(self, conn, member_id: str) -> None:
+        """把 members.face_feature 镜像刷新为该成员最新一条模板（无模板则清空）。"""
+        row = conn.execute(
+            "SELECT feature FROM member_face_features WHERE member_id=? "
+            "ORDER BY created_at DESC LIMIT 1", (member_id,)).fetchone()
+        conn.execute("UPDATE members SET face_feature=?, updated_at=? WHERE id=?",
+                     (row["feature"] if row else "",
+                      now_local(self.tz_offset_hours).isoformat(), member_id))
+
+    def delete_member_face_feature(self, member_id: str, feature_id: str) -> dict:
+        """删掉某成员的一条人脸模板：刷新单字段镜像；还有模板→记 upsert，清空→记 delete tombstone；版本 +1。"""
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT id FROM member_face_features WHERE id=? AND member_id=?",
+                (feature_id, member_id)).fetchone()
+            if not row:
+                return {"ok": False, "error": "该人脸模板不存在或不属于该成员"}
+            conn.execute("DELETE FROM member_face_features WHERE id=?", (feature_id,))
+            self._face_mirror_refresh(conn, member_id)
+            left = conn.execute("SELECT COUNT(*) c FROM member_face_features WHERE member_id=?",
+                                (member_id,)).fetchone()["c"]
+            ver = self._bump_face_lib_version(conn)
+            self._face_changelog_add(conn, ver, member_id, "upsert" if left else "delete",
+                                     now_local(self.tz_offset_hours).isoformat())
+            return {"ok": True, "remaining": left, "version": ver}
+
+    def clear_member_face_features(self, member_id: str) -> dict:
+        """清空某成员全部人脸模板（镜像清空、记 delete tombstone、版本 +1）。"""
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM member_face_features WHERE member_id=?", (member_id,))
+            self._face_mirror_refresh(conn, member_id)
+            ver = self._bump_face_lib_version(conn)
+            self._face_changelog_add(conn, ver, member_id, "delete",
+                                     now_local(self.tz_offset_hours).isoformat())
+            return {"ok": True, "remaining": 0, "version": ver}
+
     def get_face_lib_version(self) -> int:
         """人脸库当前版本号（心跳回报给节点，节点据此决定是否拉增量）。"""
         conn = self.connect()

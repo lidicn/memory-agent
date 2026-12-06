@@ -294,10 +294,49 @@ async def member_face_orphan_resolve(request: Request):
     return ok({"message": "已归属", **res})
 
 
+async def member_face_features(request: Request):
+    """人脸数据库管理视图：按成员列模板元数据（不含特征本体，只给长度/来源/时间）。"""
+    _, err = require_user(request)
+    if err:
+        return err
+    data = await asyncio.to_thread(runtime(request).store.get_face_features_ui)
+    return ok(data)
+
+
+async def member_face_feature_delete(request: Request):
+    """删除某成员的一条人脸模板。"""
+    _, err = require_admin(request)
+    if err:
+        return err
+    member_id = request.path_params.get("member_id", "")
+    feature_id = request.path_params.get("feature_id", "")
+    res = await asyncio.to_thread(
+        runtime(request).store.delete_member_face_feature, member_id, feature_id)
+    if not res.get("ok"):
+        return error(res.get("error", "删除失败"))
+    return ok({"message": "人脸模板已删除", **res})
+
+
+async def member_face_features_clear(request: Request):
+    """清空某成员全部人脸模板。"""
+    _, err = require_admin(request)
+    if err:
+        return err
+    member_id = request.path_params.get("member_id", "")
+    res = await asyncio.to_thread(
+        runtime(request).store.clear_member_face_features, member_id)
+    if not res.get("ok"):
+        return error(res.get("error", "清空失败"))
+    return ok({"message": "该成员人脸模板已清空", **res})
+
+
 ROUTES = [
-    # orphan 归属静态路径必须排在 /api/members/{member_id} 之前，否则会被动态段吞掉
+    # orphan / 人脸库静态路径必须排在 /api/members/{member_id} 之前，否则会被动态段吞掉
     Route("/api/members/face-orphans", member_face_orphans, methods=["GET"]),
     Route("/api/members/face-orphans/resolve", member_face_orphan_resolve, methods=["POST"]),
+    Route("/api/members/face-features", member_face_features, methods=["GET"]),
+    Route("/api/members/{member_id}/face-features", member_face_features_clear, methods=["DELETE"]),
+    Route("/api/members/{member_id}/face-features/{feature_id}", member_face_feature_delete, methods=["DELETE"]),
     Route("/api/members", member_list, methods=["GET"]),
     Route("/api/members", member_create, methods=["POST"]),
     Route("/api/members/{member_id}", member_detail, methods=["GET"]),

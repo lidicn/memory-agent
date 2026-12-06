@@ -253,6 +253,9 @@ export const api = {
   memberInsightFeedback: (memberId) => get('/api/members/' + memberId + '/insight-feedback'),
   faceOrphans: () => get('/api/members/face-orphans'),
   resolveFaceOrphan: (body) => post('/api/members/face-orphans/resolve', body),
+  faceFeatures: () => get('/api/members/face-features'),
+  deleteFaceFeature: (memberId, featureId) => del('/api/members/' + encodeURIComponent(memberId) + '/face-features/' + encodeURIComponent(featureId)),
+  clearFaceFeatures: (memberId) => del('/api/members/' + encodeURIComponent(memberId) + '/face-features'),
   researcherDirectionFeedback: () => get('/api/researcher/direction-feedback'),
   arenaAnalytics: (arenaId) => get('/api/arena/analytics' + (arenaId ? '?arena_id=' + encodeURIComponent(arenaId) : '')),
 

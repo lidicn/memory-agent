@@ -20,7 +20,7 @@ import os
 import time
 import uuid
 
-from memory_agent import __version__ as __app_version__
+from memory_agent import PLAN_VERSION, __version__ as __app_version__
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -38,13 +38,27 @@ DEFAULT_REPO = "https://github.com/lidicn/memory-agent.git"
 DEFAULT_BRANCH = "main"
 
 
+def _live_version() -> str:
+    """实时版本：优先用宿主预检写的当前 commit（免重启陈旧），读不到退回进程冻结的 __app_version__。"""
+    try:
+        preview_path = os.path.join(DATA_DIR, ".update_available.json")
+        if os.path.isfile(preview_path):
+            with open(preview_path, encoding="utf-8") as f:
+                commit = (json.load(f).get("local_commit") or "")[:7]
+            if commit:
+                return f"{PLAN_VERSION}+{commit}"
+    except Exception:
+        pass
+    return __app_version__
+
+
 async def get_version(request: Request):
     """返回当前版本信息。admin only。"""
     user, err = require_admin(request)
     if err:
         return err
     info: dict = {
-        "version": __app_version__,
+        "version": _live_version(),
         "commit": "", "branch": "", "tag": "", "dirty": None,
     }
     # 从宿主预检脚本写的 .update_available.json 读取当前 commit（容器内无 .git）
@@ -117,18 +131,19 @@ async def apply_update(request: Request):
         body = {}
 
     confirm_version = (body.get("confirm_version") or "").strip()
+    cur_ver = _live_version()
     if not confirm_version:
         return JSONResponse({
             "ok": False,
             "error": "需要确认版本号",
-            "detail": f"请在 body 中传 confirm_version=\"{__app_version__}\"",
+            "detail": f"请在 body 中传 confirm_version=\"{cur_ver}\"",
         }, status_code=400)
 
-    if confirm_version != __app_version__:
+    if confirm_version != cur_ver:
         return JSONResponse({
             "ok": False,
             "error": "版本号不匹配，已拒绝更新",
-            "expected": __app_version__,
+            "expected": cur_ver,
             "received": confirm_version,
         }, status_code=400)
 
@@ -150,7 +165,7 @@ async def apply_update(request: Request):
         "ref": branch,
         "requested_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "requested_by": user.get("username", "admin"),
-        "version": __app_version__,
+        "version": cur_ver,
     }
     # D2（审计 20261012）：临时名曾是固定的 MARKER_PATH + ".tmp" —— 两名管理员并发点
     # 「检查更新」时两次 json.dump 会写同一个文件，内容交错后 marker 的 ref/requested_by
@@ -198,7 +213,7 @@ async def update_status(request: Request):
     return JSONResponse({
         "pending": pending,
         "result": result,
-        "current_version": __app_version__,
+        "current_version": _live_version(),
     })
 
 
