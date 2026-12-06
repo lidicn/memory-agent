@@ -119,6 +119,25 @@ class FaceNodeRegistry:
     def _online(self, node: FaceNode) -> bool:
         return (time.monotonic() - node.last_heartbeat) <= self._ttl
 
+    def has_online_url(self, url: str, exclude_id: str = "") -> bool:
+        """是否已有其它在线节点占用了同一 url。
+
+        静态兜底（keepalive）用：app 已自注册同一物理设备（如手机自报
+        ``phone-mix-3-xxxx``）时，不再重复登记静态 id（``phone-mix-3``），
+        避免同一设备在池里出现两个节点、口径混乱。app 掉线后该条 TTL 掉，
+        再由此处放行静态兜底补回。
+        """
+        u = (url or "").rstrip("/")
+        if not u:
+            return False
+        with self._lock:
+            for n in self._nodes.values():
+                if n.node_id == exclude_id:
+                    continue
+                if (n.url or "").rstrip("/") == u and self._online(n):
+                    return True
+        return False
+
     def list_nodes(self) -> list[dict]:
         with self._lock:
             out = []

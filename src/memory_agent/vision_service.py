@@ -1318,6 +1318,14 @@ class VisionService:
                 url = str(nd.get("url") or "").strip()
                 if not nid or not url:
                     continue
+                # 去重：同一 url 已有 app 自注册的在线节点时跳过静态兜底登记，
+                # 避免同一物理设备出现两个 id（如 phone-mix-3 + phone-mix-3-xxxx）。
+                # app 掉线后该条 TTL 掉，下一轮自然放行静态兜底补回。
+                try:
+                    if self.face.has_online_url(url, nid):
+                        continue
+                except Exception:  # noqa: BLE001 - 去重查询失败不阻塞兜底
+                    pass
                 try:
                     h = await asyncio.to_thread(
                         lambda u=url: httpx.get(u.rstrip("/") + "/api/health", timeout=3.0).json())

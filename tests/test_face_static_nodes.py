@@ -25,3 +25,18 @@ def test_static_nodes_types_and_urls():
     assert m["phone-mix-3"]["node_type"] == "phone"
     for n in c.face_static_nodes:
         assert n.get("url", "").startswith("http://")
+
+
+def test_has_online_url_dedup():
+    """同 url 已有 app 自注册在线节点时，静态兜底应判「已覆盖」跳过（防重复节点）。"""
+    from memory_agent.face_node_registry import FaceNodeRegistry
+
+    reg = FaceNodeRegistry()
+    reg.register("phone-mix-3-6f1276fb", "phone", "http://192.168.2.144:8080")
+    # app 已自注册该 url → 静态 phone-mix-3 应判「同 url 已在线」
+    assert reg.has_online_url("http://192.168.2.144:8080", "phone-mix-3") is True
+    # 排除自身时不算（静态节点自己刷新不受阻）
+    assert reg.has_online_url("http://192.168.2.144:8080", "phone-mix-3-6f1276fb") is False
+    # 不同 url 不算
+    assert reg.has_online_url("http://192.168.2.200:18080", "phone-mix-3") is False
+
