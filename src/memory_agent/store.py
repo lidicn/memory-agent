@@ -247,6 +247,16 @@ CREATE TABLE IF NOT EXISTS member_face_features (
     UNIQUE(member_id, sdk_version, feature_hash)
 );
 CREATE INDEX IF NOT EXISTS idx_mff_member ON member_face_features(member_id);
+-- 2026-12-07 P0-2/P0-3：人脸库变更日志。节点下行 ?since= 时只回「since 之后变更的成员」，
+-- 删除/清空以 action='delete' 落 tombstone，节点据此删本地对应成员人脸。按成员粒度记账。
+CREATE TABLE IF NOT EXISTS face_lib_changelog (
+    seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+    version   INTEGER NOT NULL,
+    member_id TEXT NOT NULL,
+    action    TEXT NOT NULL,
+    ts        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_flc_version ON face_lib_changelog(version);
 CREATE TABLE IF NOT EXISTS member_tags (
     id            TEXT PRIMARY KEY,
     member_id     TEXT NOT NULL,
@@ -1316,6 +1326,18 @@ class Store:
                          "arcsoft_3.0_android", "migrated", _now))
             except Exception as _exc:  # noqa: BLE001 - 迁移失败不阻断启动
                 print(f"[Store] member_face_features 迁移异常: {_exc}")
+            # 2026-12-07 P0-2：人脸库变更日志起点版本。此版本之前的变更未记日志，
+            # 节点 since < base 时退回全量（保证不漏），since >= base 才走增量。
+            try:
+                _has_base = conn.execute(
+                    "SELECT value FROM meta WHERE key='face_lib_changelog_base'").fetchone()
+                if not _has_base:
+                    _cur_ver = self._face_lib_version_get(conn)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key,value) VALUES('face_lib_changelog_base',?)",
+                        (str(_cur_ver),))
+            except Exception as _exc:  # noqa: BLE001 - 迁移失败不阻断启动
+                print(f"[Store] face_lib_changelog_base 初始化异常: {_exc}")
             # 增量迁移：已存在库补列（CREATE TABLE IF NOT EXISTS 不会改旧表）
             # v0.5 记忆统一入库：agent_memories 增加来源字段 source（缺省 'ma' 视为本服务原生）
             try:
@@ -4253,10 +4275,18 @@ class Store:
     def delete_member(self, member_id: str) -> None:
         conn = self.connect()
         with self._lock:
+            had_face = conn.execute(
+                "SELECT COUNT(*) c FROM member_face_features WHERE member_id=?",
+                (member_id,)).fetchone()["c"]
             conn.execute("DELETE FROM members WHERE id = ?", (member_id,))
             conn.execute("DELETE FROM member_rooms WHERE member_id = ?", (member_id,))
             conn.execute("DELETE FROM member_devices WHERE member_id = ?", (member_id,))
             conn.execute("DELETE FROM member_tags WHERE member_id = ?", (member_id,))
+            conn.execute("DELETE FROM member_face_features WHERE member_id = ?", (member_id,))
+            if had_face:
+                ver = self._bump_face_lib_version(conn)
+                self._face_changelog_add(
+                    conn, ver, member_id, "delete", now_local(self.tz_offset_hours).isoformat())
             conn.commit()
 
     def merge_members(self, source_id: str, target_id: str) -> dict:
@@ -4349,6 +4379,20 @@ class Store:
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('face_lib_version', ?)", (str(nv),))
         return nv
 
+    def _face_changelog_base_get(self, conn) -> int:
+        row = conn.execute("SELECT value FROM meta WHERE key='face_lib_changelog_base'").fetchone()
+        try:
+            return int(row["value"]) if row else 0
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _face_changelog_add(conn, version: int, member_id: str, action: str, ts: str) -> None:
+        """记一条成员级人脸库变更（action = upsert | delete）。"""
+        conn.execute(
+            "INSERT INTO face_lib_changelog(version,member_id,action,ts) VALUES(?,?,?,?)",
+            (int(version), member_id, action, ts))
+
     def add_member_face_feature(self, member_id: str, feature: str,
                                 sdk_version: str = "arcsoft_3.0_android",
                                 source_node: str = "") -> dict:
@@ -4385,6 +4429,7 @@ class Store:
             for r in rows[self.FACE_MAX_TEMPLATES:]:
                 conn.execute("DELETE FROM member_face_features WHERE id=?", (r["id"],))
             ver = self._bump_face_lib_version(conn)
+            self._face_changelog_add(conn, ver, member_id, "upsert", now)
             return {"ok": True, "action": action, "member_id": member_id, "version": ver}
 
     def set_member_face_feature(self, member_id: str, face_feature: str,
@@ -4392,10 +4437,12 @@ class Store:
         """兼容旧接口：写一条模板（空串=清除该成员全部模板 + 镜像）。"""
         if not face_feature:
             with self.transaction() as conn:
+                _now = now_local(self.tz_offset_hours).isoformat()
                 conn.execute("DELETE FROM member_face_features WHERE member_id=?", (member_id,))
                 conn.execute("UPDATE members SET face_feature='', updated_at=? WHERE id=?",
-                             (now_local(self.tz_offset_hours).isoformat(), member_id))
-                self._bump_face_lib_version(conn)
+                             (_now, member_id))
+                ver = self._bump_face_lib_version(conn)
+                self._face_changelog_add(conn, ver, member_id, "delete", _now)
             return True
         res = self.add_member_face_feature(member_id, face_feature, sdk_version, source_node)
         return bool(res.get("ok")) and res.get("action") != "rejected"
@@ -4434,11 +4481,49 @@ class Store:
             return self._face_lib_version_get(conn)
 
     def get_face_lib(self, since: int = 0) -> dict:
-        """节点下行：{version, sdk_version, feature_len, members:[{member_id,name,face_feature,updated_at,features:[...]}], deleted:[]}。
-        保留 members[].face_feature 单字段（最新一条）兼容只读单字段的旧节点。"""
+        """节点下行：{version, sdk_version, feature_len, members:[{member_id,name,face_feature,updated_at,features:[...]}], deleted:[member_id]}。
+
+        since<=0 或 since 早于变更日志起点（base）→ 全量下发；
+        since>=base → 只回 since 之后有变更的成员（upsert 的最新态）与被删成员 id（tombstone）。
+        删除/清空以 tombstone 下发，节点据此删本地对应成员人脸。members[].face_feature 仍保留单字段镜像（兼容旧节点）。
+        """
         conn = self.connect()
         with self._lock:
             ver = self._face_lib_version_get(conn)
+            base = self._face_changelog_base_get(conn)
+            deleted: list[str] = []
+            if since and since >= base:
+                # 增量：since 之后每个成员的最新一次动作
+                rows = conn.execute(
+                    "SELECT c.member_id AS member_id, c.action AS action "
+                    "FROM face_lib_changelog c JOIN ("
+                    "  SELECT member_id, MAX(seq) mseq FROM face_lib_changelog "
+                    "  WHERE version > ? GROUP BY member_id) t ON c.seq = t.mseq",
+                    (since,)).fetchall()
+                members = []
+                for r in rows:
+                    mid = r["member_id"]
+                    if r["action"] == "delete":
+                        deleted.append(mid)
+                        continue
+                    m = conn.execute(
+                        "SELECT id, name, face_feature, updated_at FROM members WHERE id=?",
+                        (mid,)).fetchone()
+                    if not m or not m["face_feature"]:
+                        deleted.append(mid)  # 已删或已清空：按 tombstone 下发
+                        continue
+                    feats = conn.execute(
+                        "SELECT feature, sdk_version, source_node, created_at FROM member_face_features "
+                        "WHERE member_id=? ORDER BY created_at DESC", (mid,)).fetchall()
+                    members.append({
+                        "member_id": m["id"], "name": m["name"],
+                        "face_feature": m["face_feature"], "updated_at": m["updated_at"],
+                        "features": [dict(f) for f in feats],
+                    })
+                return {"version": ver, "sdk_version": "arcsoft_3.0_android",
+                        "feature_len": self.FACE_FEATURE_LEN, "members": members,
+                        "deleted": deleted}
+            # 全量下发
             mrows = conn.execute(
                 "SELECT id, name, face_feature, updated_at FROM members "
                 "WHERE face_feature IS NOT NULL AND face_feature != ''").fetchall()
