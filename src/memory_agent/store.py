@@ -4474,6 +4474,83 @@ class Store:
                          (_j.dumps(cur, ensure_ascii=False),))
             return len([o for o in cur if isinstance(o, dict)])
 
+    def get_face_orphans(self) -> list[dict]:
+        """列出待归属 orphan（供 WebUI 人工归属）。不返回特征 blob 本体，只报是否带特征。"""
+        import json as _j
+        conn = self.connect()
+        with self._lock:
+            row = conn.execute("SELECT value FROM meta WHERE key='face_orphans'").fetchone()
+            try:
+                cur = _j.loads(row["value"]) if row and row["value"] else []
+            except Exception:
+                cur = []
+            out = []
+            for o in cur:
+                if not isinstance(o, dict):
+                    continue
+                feat = o.get("feature") or ""
+                out.append({
+                    "node_id": o.get("node_id", ""),
+                    "name": (o.get("name") or "").strip(),
+                    "sdk_version": o.get("sdk_version", ""),
+                    "seen_at": o.get("seen_at", ""),
+                    "has_feature": bool(str(feat).strip()),
+                })
+            return out
+
+    def resolve_face_orphan(self, node_id: str, name: str, action: str,
+                            member_id: str = "", new_member_name: str = "") -> dict:
+        """人工归属一条 orphan：action='new'（新建成员）/ 'merge'（并入已有成员）/ 'ignore'（忽略丢弃）。
+        有特征则把该特征写入对应成员（复用 add_member_face_feature 的去重与每人模板数封顶），再从 pending 移除该条。
+        返回 {ok, action, member_id, had_feature, remaining}。"""
+        import json as _j
+        name = (name or "").strip()
+        node_id = (node_id or "").strip()
+        action = (action or "").strip().lower()
+        if action not in ("new", "merge", "ignore"):
+            return {"ok": False, "error": f"未知动作: {action}"}
+        conn = self.connect()
+        with self._lock:
+            row = conn.execute("SELECT value FROM meta WHERE key='face_orphans'").fetchone()
+            try:
+                cur = _j.loads(row["value"]) if row and row["value"] else []
+            except Exception:
+                cur = []
+        target = next((o for o in cur if isinstance(o, dict)
+                       and (o.get("node_id") or "").strip() == node_id
+                       and (o.get("name") or "").strip() == name), None)
+        if target is None:
+            return {"ok": False, "error": "该 orphan 不存在（可能已被处理）"}
+        feat = target.get("feature") or ""
+        sdk = target.get("sdk_version") or "arcsoft_3.0_android"
+        had_feature = bool(str(feat).strip())
+        resolved_mid = ""
+        if action == "new":
+            mname = (new_member_name or name).strip()
+            if not mname:
+                return {"ok": False, "error": "新建成员需要姓名"}
+            mem = self.create_member(mname)
+            resolved_mid = mem.get("id", "")
+            if had_feature:
+                self.add_member_face_feature(resolved_mid, feat, sdk, node_id)
+        elif action == "merge":
+            if not member_id:
+                return {"ok": False, "error": "并入需要 member_id"}
+            if not self.get_member(member_id):
+                return {"ok": False, "error": "目标成员不存在"}
+            resolved_mid = member_id
+            if had_feature:
+                self.add_member_face_feature(resolved_mid, feat, sdk, node_id)
+        rest = [o for o in cur if not (isinstance(o, dict)
+                and (o.get("node_id") or "").strip() == node_id
+                and (o.get("name") or "").strip() == name)]
+        with self._lock:
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('face_orphans',?)",
+                         (_j.dumps(rest, ensure_ascii=False),))
+            conn.commit()
+        return {"ok": True, "action": action, "member_id": resolved_mid,
+                "had_feature": had_feature, "remaining": len(rest)}
+
     def get_face_lib_version(self) -> int:
         """人脸库当前版本号（心跳回报给节点，节点据此决定是否拉增量）。"""
         conn = self.connect()

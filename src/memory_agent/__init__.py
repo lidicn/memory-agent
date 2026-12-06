@@ -7,8 +7,9 @@
 # 版本策略（2026-12-02 出资人授权 MA 自定，要求版本号对应开发/功能进度）：
 #   1.3.0 = 大版本起点「洞察可信 + faceid 应用」；此后每完成一批功能即上调：
 #   1.3.1 = 人脸库真源 P0 批收口（多模板子表/上行幂等/注册心跳带版本/节点自愈/去重/docker200 raw JPEG/orphan/?since= 增量+tombstone）；
+#   1.3.2 = orphan 人工归属 WebUI（members 页待归属人脸卡片 + 归属弹窗：新建/并入/忽略）；
 #   1.3.x 继续修洞察/faceid 查询与洞察层，1.4.0 = Arcface 接摄像头 + 节点自动路由（全屋覆盖）。
-PLAN_VERSION = "1.3.1"
+PLAN_VERSION = "1.3.2"
 
 
 def _resolve_version() -> str:

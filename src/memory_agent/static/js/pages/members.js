@@ -34,6 +34,20 @@ const TPL = `
     </button>
   </div>
 
+  <!-- 待归属人脸（orphan：节点有、MA 无归属）-->
+  <div x-show="orphans.length" x-cloak class="card p-4 border border-amber-400/30 bg-amber-400/5">
+    <div class="flex items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <span class="text-xl">🪪</span>
+        <div class="min-w-0">
+          <p class="font-medium text-sm">发现 <span x-text="orphans.length"></span> 张待归属人脸</p>
+          <p class="text-[11px] text-txt-3">来自 ArcFace 节点、MA 里还没有归属成员的人脸，确认后归入成员</p>
+        </div>
+      </div>
+      <button class="btn-primary btn-sm shrink-0" @click="orphanOpen = true">去归属</button>
+    </div>
+  </div>
+
   <!-- 加载中 -->
   <div x-show="loading" class="card p-8 grid place-items-center text-txt-3">
     <span class="spinner"></span><span class="ml-2 text-xs">加载中…</span>
@@ -396,12 +410,53 @@ const TPL = `
     </div>
   </div>
 </div>
+
+<!-- 待归属人脸归属弹窗 -->
+<div class="fixed inset-0 z-50 grid place-items-center" x-show="orphanOpen" x-cloak>
+  <div class="absolute inset-0 bg-black/80" @click="orphanOpen = false"></div>
+  <div class="relative card bg-ink-900 w-[480px] max-w-[93vw] max-h-[85vh] flex flex-col anim-in">
+    <div class="p-5 border-b border-white/10 flex items-center justify-between shrink-0">
+      <h3 class="font-semibold">归属未识别的人脸</h3>
+      <button class="icon-btn" @click="orphanOpen = false" title="关闭">
+        <svg viewBox="0 0 24 24" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="flex-1 overflow-y-auto p-5 space-y-3">
+      <p class="text-[12px] text-txt-3 leading-relaxed">这些人脸是节点本地注册、但 MA 里还没归属成员的。选择「新建成员」或「并入某位成员」，或忽略丢弃。</p>
+      <template x-for="(o, i) in orphans" :key="o.node_id + '|' + o.name">
+        <div class="rounded-xl bg-white/5 p-3 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <p class="text-sm font-medium truncate" x-text="o.name"></p>
+            <span class="text-[10px] shrink-0 px-2 py-0.5 rounded-full" :class="o.has_feature ? 'bg-brand/20 text-brand' : 'bg-white/10 text-txt-3'" x-text="o.has_feature ? '含人脸特征' : '仅名字'"></span>
+          </div>
+          <p class="text-[10px] text-txt-3" x-text="'节点 ' + o.node_id + (o.seen_at ? ' · ' + o.seen_at : '')"></p>
+          <div class="flex gap-2 items-center">
+            <select class="inp flex-1" x-model="o._target">
+              <option value="__new__" x-text="'新建成员「' + o.name + '」'"></option>
+              <template x-for="m in members" :key="m.id">
+                <option :value="m.id" x-text="'并入：' + m.name"></option>
+              </template>
+              <option value="__ignore__">忽略（丢弃这条）</option>
+            </select>
+            <button class="btn-primary btn-sm shrink-0" @click="resolveOrphan(o, i)">确认</button>
+          </div>
+        </div>
+      </template>
+      <p x-show="!orphans.length" class="text-xs text-txt-3 text-center py-6">没有待归属人脸</p>
+    </div>
+    <div class="p-5 border-t border-white/10 flex justify-end bg-ink-900 shrink-0">
+      <button class="btn-ghost" @click="orphanOpen = false">关闭</button>
+    </div>
+  </div>
+</div>
 `;
 
 export const membersPage = () => ({
   tpl: TPL,
   loading: false,
   members: [],
+  orphans: [],
+  orphanOpen: false,
   roomsOptions: [],
   deviceOptions: [],
   deviceSearch: '',
@@ -438,6 +493,12 @@ export const membersPage = () => ({
     try {
       const d = await api.members();
       this.members = d.members || [];
+      try {
+        const o = await api.faceOrphans();
+        this.orphans = (o.orphans || []).map((x) => ({ ...x, _target: '__new__' }));
+      } catch (e2) {
+        this.orphans = [];
+      }
     } catch (e) {
       this.$store.app.err(e.message || '加载成员失败');
     } finally {
@@ -847,5 +908,21 @@ export const membersPage = () => ({
     } catch (e) {
     this.$store.app.err(e.message || '反馈失败');
     }
+    },
+
+    async resolveOrphan(o, i) {
+      const t = o._target || '__new__';
+      let body;
+      if (t === '__ignore__') body = { node_id: o.node_id, name: o.name, action: 'ignore' };
+      else if (t === '__new__') body = { node_id: o.node_id, name: o.name, action: 'new', new_member_name: o.name };
+      else body = { node_id: o.node_id, name: o.name, action: 'merge', member_id: t };
+      try {
+        await api.resolveFaceOrphan(body);
+        this.$store.app.ok('已归属');
+        await this.load();
+        if (!this.orphans.length) this.orphanOpen = false;
+      } catch (e) {
+        this.$store.app.err(e.message || '归属失败');
+      }
     },
     });

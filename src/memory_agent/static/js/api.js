@@ -251,6 +251,8 @@ export const api = {
   agentMemorySweep: () => post('/api/agent/memories/sweep'),
   agentMemoryRetrieve: (body) => post('/api/agent/memories/retrieve', body),
   memberInsightFeedback: (memberId) => get('/api/members/' + memberId + '/insight-feedback'),
+  faceOrphans: () => get('/api/members/face-orphans'),
+  resolveFaceOrphan: (body) => post('/api/members/face-orphans/resolve', body),
   researcherDirectionFeedback: () => get('/api/researcher/direction-feedback'),
   arenaAnalytics: (arenaId) => get('/api/arena/analytics' + (arenaId ? '?arena_id=' + encodeURIComponent(arenaId) : '')),
 

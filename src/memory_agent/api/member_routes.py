@@ -269,7 +269,35 @@ async def member_insight_feedback(request: Request):
     return ok(data)
 
 
+async def member_face_orphans(request: Request):
+    """列出待归属的 orphan 人脸（节点本地有、MA 无归属；WebUI 人工归属）。"""
+    _, err = require_user(request)
+    if err:
+        return err
+    items = await asyncio.to_thread(runtime(request).store.get_face_orphans)
+    return ok({"orphans": items, "total": len(items)})
+
+
+async def member_face_orphan_resolve(request: Request):
+    """人工归属一条 orphan：action = new（新建成员）/ merge（并入已有成员）/ ignore（忽略）。"""
+    _, err = require_admin(request)
+    if err:
+        return err
+    body = await json_body(request)
+    res = await asyncio.to_thread(
+        runtime(request).store.resolve_face_orphan,
+        body.get("node_id", ""), body.get("name", ""), body.get("action", ""),
+        body.get("member_id", ""), body.get("new_member_name", ""),
+    )
+    if not res.get("ok"):
+        return error(res.get("error", "归属失败"))
+    return ok({"message": "已归属", **res})
+
+
 ROUTES = [
+    # orphan 归属静态路径必须排在 /api/members/{member_id} 之前，否则会被动态段吞掉
+    Route("/api/members/face-orphans", member_face_orphans, methods=["GET"]),
+    Route("/api/members/face-orphans/resolve", member_face_orphan_resolve, methods=["POST"]),
     Route("/api/members", member_list, methods=["GET"]),
     Route("/api/members", member_create, methods=["POST"]),
     Route("/api/members/{member_id}", member_detail, methods=["GET"]),
