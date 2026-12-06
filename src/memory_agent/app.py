@@ -84,6 +84,7 @@ DEVICE_ENDPOINTS = (
     "/api/face/node/register",
     "/api/face/node/heartbeat",
     "/api/face/node/lib",
+    "/api/face/node/orphans",
 )
 
 # HA Assist（v1.0-2）：OpenAI 兼容会话端点，供 HA 的会话集成调用（家庭记忆问答）。
