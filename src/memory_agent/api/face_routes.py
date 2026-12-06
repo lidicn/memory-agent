@@ -150,6 +150,19 @@ async def face_node_lib_post(request: Request):
                "action": res.get("action"), "version": res.get("version")})
 
 
+async def face_node_orphans(request: Request):
+    """节点上报「本地有、MA 没有」的人脸（orphan）：落 pending，人工在 WebUI 定归属
+    （建成员/并入某人/忽略）；⛔ 自动建、⛔ 自动丢。设备端点。"""
+    deny = _require_device(request)
+    if deny:
+        return deny
+    body = await json_body(request)
+    items = body.get("items") if isinstance(body.get("items"), list) else []
+    node_id = (body.get("node_id") or "").strip()
+    n = await asyncio.to_thread(runtime(request).store.add_face_orphans, node_id, items)
+    return ok({"ok": True, "pending": n, "count": len(items)})
+
+
 async def face_node_list(request: Request):
     """列出全部节点及其在线状态（调试/状态用，需登录）。"""
     _, err = require_user(request)
@@ -230,6 +243,7 @@ ROUTES = [
     Route("/api/face/node/heartbeat", face_node_heartbeat, methods=["POST"]),
     Route("/api/face/node/lib", face_node_lib_get, methods=["GET"]),
     Route("/api/face/node/lib", face_node_lib_post, methods=["POST"]),
+    Route("/api/face/node/orphans", face_node_orphans, methods=["POST"]),
     Route("/api/face/node/list", face_node_list, methods=["GET"]),
     Route("/api/face/lib", face_lib_get, methods=["GET"]),
     Route("/api/face/lib", face_lib_post, methods=["POST"]),

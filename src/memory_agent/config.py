@@ -293,7 +293,7 @@ class Config:
     # 解决「MA 重启清空节点池、电视/手机 app 只心跳不重注册 ⇒ 节点随 MA 重启丢失」的自愈问题。
     # 生产节点地址（可被 config.json 覆盖）；docker=主(200)/phone(100)/tv=副(20)。
     face_static_nodes: List[dict] = field(default_factory=lambda: [
-        {"node_id": "docker-arcface", "node_type": "docker",
+        {"node_id": "docker200", "node_type": "docker",
          "url": "http://192.168.2.200:18080", "room": ""},
         {"node_id": "tv-livingroom", "node_type": "tv",
          "url": "http://192.168.2.238:8080", "room": "客厅"},

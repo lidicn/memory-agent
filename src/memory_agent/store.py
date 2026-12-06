@@ -4400,6 +4400,33 @@ class Store:
         res = self.add_member_face_feature(member_id, face_feature, sdk_version, source_node)
         return bool(res.get("ok")) and res.get("action") != "rejected"
 
+    def add_face_orphans(self, node_id: str, items: list) -> int:
+        """节点上报「本地有、MA 没有」的人脸（orphan）：落 meta pending，人工在 WebUI 定归属
+        （建成员/并入/忽略）；⛔ 自动建、⛔ 自动丢。返回 pending 总数。"""
+        import json as _j
+        with self.transaction() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key='face_orphans'").fetchone()
+            try:
+                cur = _j.loads(row["value"]) if row and row["value"] else []
+            except Exception:
+                cur = []
+            seen = {(o.get("node_id"), (o.get("name") or "").strip())
+                    for o in cur if isinstance(o, dict)}
+            now = now_local(self.tz_offset_hours).isoformat()
+            for it in items or []:
+                if not isinstance(it, dict):
+                    continue
+                nm = (it.get("name") or "").strip()
+                if not nm or (node_id, nm) in seen:
+                    continue
+                cur.append({"node_id": node_id, "name": nm,
+                            "feature": it.get("feature", ""),
+                            "sdk_version": it.get("sdk_version", ""), "seen_at": now})
+                seen.add((node_id, nm))
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('face_orphans',?)",
+                         (_j.dumps(cur, ensure_ascii=False),))
+            return len([o for o in cur if isinstance(o, dict)])
+
     def get_face_lib_version(self) -> int:
         """人脸库当前版本号（心跳回报给节点，节点据此决定是否拉增量）。"""
         conn = self.connect()

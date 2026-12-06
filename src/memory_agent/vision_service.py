@@ -680,15 +680,31 @@ class VisionService:
             # 无在线且引擎就绪的节点：如实降级（上层走 VLM）。engine_ready=False 的节点不再被误选。
             _logger.info("recognize_face: 无可用(engine_ready)Arcface 节点，降级 VLM（room=%s）", room)
             return None
-        if isinstance(image, (bytes, bytearray)):
-            payload_img = "data:image/jpeg;base64," + base64.b64encode(bytes(image)).decode()
-        else:
-            payload_img = image  # 已是 b64 / data URL
         url = (node.url or "").rstrip("/") + "/api/recognize"
         try:
-            resp = httpx.post(
-                url, json={"image": payload_img, "min_conf": min_conf}, timeout=timeout
-            )
+            if str(getattr(node, "node_type", "")) == "docker":
+                # docker 版（redroid）的 /api/recognize 收 **raw JPEG**（Content-Type: image/jpeg）；
+                # 不认 JSON/data URL。见 ArcFace 2026-12-06 变更通知。
+                if isinstance(image, (bytes, bytearray)):
+                    raw = bytes(image)
+                else:
+                    s = str(image)
+                    if s.startswith("data:") and "," in s:
+                        s = s.split(",", 1)[1]
+                    try:
+                        raw = base64.b64decode(s)
+                    except Exception:  # noqa: BLE001 - 兜底当原始字符串
+                        raw = str(image).encode("utf-8")
+                resp = httpx.post(url, content=raw,
+                                  headers={"Content-Type": "image/jpeg"}, timeout=timeout)
+            else:
+                if isinstance(image, (bytes, bytearray)):
+                    payload_img = "data:image/jpeg;base64," + base64.b64encode(bytes(image)).decode()
+                else:
+                    payload_img = image  # 已是 b64 / data URL
+                resp = httpx.post(
+                    url, json={"image": payload_img, "min_conf": min_conf}, timeout=timeout
+                )
             resp.raise_for_status()
             data = resp.json()
         except Exception as exc:  # noqa: BLE001
