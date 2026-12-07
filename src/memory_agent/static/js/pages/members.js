@@ -288,6 +288,23 @@ const TPL = `
           </div>
         </div>
 
+        <!-- 人脸出现记录（faceid）-->
+        <div>
+          <div class="flex items-center justify-between">
+            <p class="section-title !mb-0">人脸出现记录</p>
+            <span class="text-[11px] text-txt-3" x-text="(presenceItems.length || 0) + ' 条（近7天）'"></span>
+          </div>
+          <div class="mt-2 space-y-1.5 max-h-48 overflow-y-auto pr-1">
+            <template x-for="(p, i) in presenceItems" :key="i">
+              <div class="flex items-center justify-between text-[12px] rounded-lg bg-white/5 px-2.5 py-1.5 gap-2">
+                <span class="shrink-0" x-text="p.room || '未知区域'"></span>
+                <span class="text-[11px] text-txt-3 truncate" x-text="(p.ts || '').replace('T', ' ') + ' · ' + (p.via || '') + (p.confidence ? ' ' + Math.round(p.confidence * 100) + '%' : '')"></span>
+              </div>
+            </template>
+            <p x-show="!presenceItems.length" class="text-xs text-txt-3 py-1">暂无该成员的人脸出现记录（需摄像头识别到并写入行为事件）</p>
+          </div>
+        </div>
+
         <!-- 专属设备 -->
         <div>
           <p class="section-title">专属设备</p>
@@ -525,6 +542,7 @@ export const membersPage = () => ({
   addTagOpen: false,
   feedbackItems: [],
   feedbackSummary: {},
+  presenceItems: [],
   form: { id: '', name: '', avatar_emoji: '🦉', avatar_bg: '#0EA5E9', avatar_url: '', note: '',
     gender: '', approx_age: '', body_type: '', body_type_custom: '', weight: '', height: '', clothing: '',
     hair: '', typical_location: '' },
@@ -867,6 +885,7 @@ export const membersPage = () => ({
     this.addTagOpen = false;
     this.drawerOpen = true;
     this.loadMemberFeedback(m.id);
+    this.loadPresence(m.name);
   },
 
   closeDrawer() {
@@ -952,6 +971,17 @@ export const membersPage = () => ({
     this.feedbackItems = [];
     this.feedbackSummary = {};
     }
+    },
+
+    async loadPresence(name) {
+      this.presenceItems = [];
+      if (!name) return;
+      try {
+        const d = await api.presenceHistory({ member: name, hours: 168, limit: 100 });
+        this.presenceItems = d.items || [];
+      } catch (e) {
+        this.presenceItems = [];
+      }
     },
 
     async fbMemory(m, useful) {

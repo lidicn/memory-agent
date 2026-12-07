@@ -249,6 +249,37 @@ async def vision_presence(request: Request):
     })
 
 
+async def vision_presence_history(request: Request):
+    """人脸在场时间线：某人何时在哪个区域（按 member/room 过滤，默认近 24h）。
+
+    ``GET /api/vision/presence/history?member=某人&room=客厅&hours=24&limit=200``
+    与 ``/api/vision/presence``（每人只留最新一条）互补：这个给完整出现记录。
+    """
+    _, err = require_user(request)
+    if err:
+        return err
+    params = request.query_params
+    member = (params.get("member") or "").strip() or None
+    room = (params.get("room") or "").strip() or None
+    raw_hours = params.get("hours")
+    try:
+        hours = float(raw_hours) if raw_hours not in (None, "") else 24.0
+    except (TypeError, ValueError):
+        return error("hours 必须是数字")
+    hours = max(0.1, min(hours, 24 * 90))
+    try:
+        limit = int(params.get("limit") or 200)
+    except (TypeError, ValueError):
+        limit = 200
+    rt = runtime(request)
+    now = now_local(rt.config.tz_offset_hours)
+    since = (now - timedelta(hours=hours)).isoformat(sep="T")
+    items = await asyncio.to_thread(
+        rt.store.presence_history, member, room, since, None, limit)
+    return ok({"member": member or "", "room": room or "", "hours": hours,
+               "since": since, "count": len(items), "items": items})
+
+
 async def behaviors_query(request: Request):
     """行为查询（spec §5.3）：?member=&room=&from=&to=&limit="""
     _, err = require_user(request)
@@ -434,6 +465,7 @@ ROUTES = [
     Route("/api/vision/analyze", vision_analyze, methods=["POST"]),
     Route("/api/events/face", events_face, methods=["POST"]),
     Route("/api/vision/presence", vision_presence, methods=["GET"]),
+    Route("/api/vision/presence/history", vision_presence_history, methods=["GET"]),
     Route("/api/vision/latest", vision_latest, methods=["GET"]),
     Route("/api/behaviors", behaviors_query, methods=["GET"]),
     Route("/api/behaviors/{event_id}/label", behaviors_label, methods=["POST"]),

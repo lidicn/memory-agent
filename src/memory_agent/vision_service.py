@@ -121,6 +121,8 @@ class VisionService:
         self._last_cleanup_day: str = ""
         self._patrol_task: asyncio.Task | None = None
         self._keepalive_task: asyncio.Task | None = None
+        self._face_presence_task: asyncio.Task | None = None
+        self._face_presence_last: dict[tuple, float] = {}  # (room, name) -> monotonic
 
     # ── 配置便捷访问 ──────────────────────────────────────────────────────
 
@@ -1339,6 +1341,95 @@ class VisionService:
                     pass
             await asyncio.sleep(20)
 
+    def _face_presence_tick(self) -> int:
+        """一轮人脸在场采集（同步，由 loop 丢线程池）：每路启用摄像头取帧→ArcFace 识别→
+        命中写一条 behavior_events（via=arcface，含 room/member_id）。返回写入条数。"""
+        cfg = self.config
+        if not getattr(cfg, "vision_face_presence_enabled", True):
+            return 0
+        if self.face is None or self.store is None:
+            return 0
+        members = self.store.list_members() if self.store else []
+        name_to_id = {m.get("name"): m.get("id") for m in members if m.get("name")}
+        cooldown = float(getattr(cfg, "vision_face_presence_write_cooldown_s", 300) or 0)
+        written = 0
+        for cam in list(self.cameras):
+            if not cam.get("enabled", True):
+                continue
+            stream = cam.get("stream") or ""
+            room = cam.get("room") or ""
+            if not stream or not room:
+                continue
+            if (getattr(cfg, "vision_face_presence_light_gate", True)
+                    and cfg.vision_light_gate and cam.get("light_gate", True)):
+                try:
+                    gate = self.room_light_state(room, cam)
+                    if gate.get("gate_on") is False:
+                        continue
+                except Exception as exc:  # noqa: BLE001 - 门槛异常不阻断该路
+                    print(f"[Vision] 人脸在场光线门槛 {room} 异常: {exc}")
+                    continue
+            try:
+                frame, _ms = self.fetch_frame(stream)
+                res = self.recognize_face(frame, room)
+            except Exception as exc:  # noqa: BLE001 - 取帧/识别失败跳过该路
+                print(f"[Vision] 人脸在场取帧/识别 {room} 异常: {exc}")
+                continue
+            if not res:
+                continue
+            key = (room, res.get("name"))
+            now_m = time.monotonic()
+            if cooldown > 0 and (now_m - self._face_presence_last.get(key, -1e9)) < cooldown:
+                continue
+            try:
+                self.store.insert_behavior_event({
+                    "room": room,
+                    "camera_src": stream,
+                    "persons": [{
+                        "name": res.get("name"),
+                        "member_id": name_to_id.get(res.get("name")),
+                        "via": "arcface",
+                        "match_confidence": res.get("confidence"),
+                        "confidence": res.get("confidence"),
+                    }],
+                    "count": 1,
+                    "action": "face_presence",
+                    "confidence": res.get("confidence"),
+                    "trigger": "face_presence",
+                    "status": "ok",
+                    "client": "ma",
+                })
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Vision] 人脸在场写事件 {room} 异常: {exc}")
+                continue
+            self._face_presence_last[key] = now_m
+            written += 1
+            print(f"[Vision] 人脸在场 {room}: {res.get('name')} "
+                  f"conf={res.get('confidence')} node={res.get('node')}")
+        return written
+
+    async def face_presence_loop(self) -> None:
+        """人脸在场采集循环：按周期跑 ``_face_presence_tick``（MA 自己的 ArcFace，不花 VLM）。"""
+        cfg = self.config
+        if not getattr(cfg, "vision_face_presence_enabled", True):
+            print("[Vision] 人脸在场采集未启用")
+            return
+        interval = max(30, int(getattr(cfg, "vision_face_presence_interval_s", 120) or 120))
+        print(f"[Vision] 人脸在场采集已启动（每 {interval}s）")
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                if not cfg.vision_enabled:
+                    continue
+                n = await asyncio.to_thread(self._face_presence_tick)
+                if n:
+                    print(f"[Vision] 人脸在场本轮写入 {n} 条")
+            except asyncio.CancelledError:
+                print("[Vision] 人脸在场采集已停止")
+                break
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Vision] 人脸在场循环异常: {exc}")
+
     async def patrol_loop(self) -> None:
         """常驻巡检：每 vision_no_tv_interval_s 对所有 no_tv 摄像头跑一次识别。
 
@@ -1387,9 +1478,13 @@ class VisionService:
             self._keepalive_task = task_registry.create(
                 self.face_node_keepalive_loop(), name="vision.face_node_keepalive"
             )
+        if self._face_presence_task is None or self._face_presence_task.done():
+            self._face_presence_task = task_registry.create(
+                self.face_presence_loop(), name="vision.face_presence"
+            )
 
     async def stop(self) -> None:
-        for _t in (self._patrol_task, self._keepalive_task):
+        for _t in (self._patrol_task, self._keepalive_task, self._face_presence_task):
             if _t is not None:
                 _t.cancel()
                 try:
@@ -1398,6 +1493,7 @@ class VisionService:
                     pass
         self._patrol_task = None
         self._keepalive_task = None
+        self._face_presence_task = None
 
     # ── 状态（设置页运行状态块）──────────────────────────────────────────
 

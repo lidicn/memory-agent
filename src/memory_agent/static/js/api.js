@@ -271,6 +271,7 @@ export const api = {
   visionTestLlm: (payload) => post('/api/vision/test-llm', payload),
   visionAnalyze: (room, force, wait) => post('/api/vision/analyze', { room, force, wait }),
   behaviors: (params) => get('/api/behaviors' + qs(params)),
+  presenceHistory: (params) => get('/api/vision/presence/history' + qs(params)),
 
   // ── 系统 / 在线更新（宿主 sidecar 标记文件模式）─────────────────
   systemVersion: () => get('/api/system/version'),

@@ -306,6 +306,12 @@ class Config:
     vision_no_tv_interval_s: int = 300       # 无 TV 房间巡检周期
     vision_light_gate: bool = True           # 光线门槛全局总闸：房间开灯才轮询
     vision_snapshot_retention_days: int = 7
+    # 人脸在场采集（faceid）：每路摄像头按周期取帧→MA 自己的 ArcFace 识别→命中写 behavior_events。
+    # 与 VLM 巡检独立（不花 VLM 钱），供「某人何时在哪个区域」查询与自动化消费。
+    vision_face_presence_enabled: bool = True
+    vision_face_presence_interval_s: int = 120   # 每轮间隔（秒）；三路串行取帧，米家关键帧 4~13s
+    vision_face_presence_light_gate: bool = True  # 暗房不取帧（省 go2rtc 等待）
+    vision_face_presence_write_cooldown_s: int = 300  # 同(房间,人)最短写入间隔，防刷屏
     # 巡检异常 MQTT 推送（Phase 2，默认关）：发现陌生人等异常时，向 MA 域名告警
     # 主题推送 {type, source, trace_id, room, alert_type, message, snapshot_url}。
     vision_alert_mqtt_enabled: bool = False

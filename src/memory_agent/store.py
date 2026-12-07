@@ -3805,6 +3805,65 @@ class Store:
                 }
         return sorted(latest.values(), key=lambda x: x["last_seen"], reverse=True)
 
+    def presence_history(
+        self, member: str | None = None, room: str | None = None,
+        since_iso: str = "", until_iso: str | None = None, limit: int = 200,
+    ) -> list[dict]:
+        """按人/房间查「某人何时在哪个区域」的时间线（展开 behavior_events.persons_json）。
+
+        只回**已识别身份**（未识别/陌生人跳过）。返回按 ts 倒序的
+        ``[{ts, room, name, member_id, via, confidence, trigger}]``。
+        与 ``recent_presence``（每人只留最新一条）互补：这个给完整出现记录。
+        """
+        conds = ["persons_json IS NOT NULL", "persons_json NOT IN ('[]','')"]
+        args: list = []
+        if since_iso:
+            conds.append("server_ts >= ?")
+            args.append(since_iso)
+        if until_iso:
+            conds.append("server_ts <= ?")
+            args.append(until_iso)
+        if room:
+            conds.append("room = ?")
+            args.append(room)
+        if member:
+            conds.append("persons_json LIKE ?")
+            args.append("%" + member + "%")
+        sql = ("SELECT server_ts, room, trigger, persons_json FROM behavior_events WHERE "
+               + " AND ".join(conds) + " ORDER BY server_ts DESC LIMIT ?")
+        cap = max(50, min(int(limit or 200), 2000))
+        args.append(cap)
+        conn = self.connect()
+        with self._lock_read("Store.presence_history", None):
+            rows = conn.execute(sql, args).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            try:
+                persons = Store._deserialize_persons(r["persons_json"])
+            except Exception:
+                continue
+            if not isinstance(persons, list):
+                continue
+            for p in persons:
+                if not isinstance(p, dict):
+                    continue
+                name = str(p.get("name") or "").strip()
+                if not name or name in _UNKNOWN_IDENTITIES:
+                    continue
+                if member and name != member:
+                    continue
+                out.append({
+                    "ts": r["server_ts"],
+                    "room": r["room"],
+                    "name": name,
+                    "member_id": p.get("member_id"),
+                    "via": _VIA_ALIAS.get(str(p.get("via") or ""), str(p.get("via") or "")),
+                    "confidence": _as_float(p.get("match_confidence", p.get("confidence"))),
+                    "trigger": r["trigger"],
+                })
+        out.sort(key=lambda x: x["ts"], reverse=True)
+        return out[:cap]
+
     def recent_occupancy(
         self, since_iso: str, room: str | None = None, limit: int = 2000
     ) -> list[dict]:
