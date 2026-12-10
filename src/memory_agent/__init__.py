@@ -10,8 +10,9 @@
 #   1.3.2 = orphan 人工归属 WebUI（members 页待归属人脸卡片 + 归属弹窗：新建/并入/忽略）；
 #   1.3.3 = 人脸数据库管理（members 页「人脸库」：按成员看模板元数据/删单条/清空，bump 版本让节点增量同步）；
 #   1.3.4 = faceid 在场采集（MA 自己 ArcFace 周期识别三路摄像头→behavior_events）+ 在场时间线查询 + 成员页出现记录；
+#   1.3.5 = 多模板与分数口径对齐（lib 去重+templates_count+image_id、raw_score/candidate 保留、心跳下发 match_threshold、phone 降为兜底）；
 #   1.3.x 继续修洞察/faceid 查询与洞察层，1.4.0 = Arcface 接摄像头 + 节点自动路由（全屋覆盖）。
-PLAN_VERSION = "1.3.4"
+PLAN_VERSION = "1.3.5"
 
 
 def _resolve_version() -> str:

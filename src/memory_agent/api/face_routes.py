@@ -54,6 +54,24 @@ def _resolve_member_id(rt, member_id: str, name: str) -> str:
     return ""
 
 
+def _resolve_match_threshold(cfg, node_id: str) -> float:
+    """节点匹配阈值：优先按节点覆盖（face_node_thresholds），否则全局 face_match_threshold；
+    非法值一律回落 0.8（⛔ 让坏配置把阈值变成 0/负数）。"""
+    threshold = 0.8
+    try:
+        threshold = float(getattr(cfg, "face_match_threshold", 0.8) or 0.8)
+    except (TypeError, ValueError):
+        threshold = 0.8
+    for ov in (getattr(cfg, "face_node_thresholds", []) or []):
+        if isinstance(ov, dict) and str(ov.get("node_id") or "") == node_id:
+            try:
+                threshold = float(ov.get("threshold"))
+            except (TypeError, ValueError):
+                pass
+            break
+    return threshold
+
+
 async def face_node_register(request: Request):
     """Arcface 节点注册：{node_id, node_type(tv|phone), url, room?}。"""
     deny = _require_device(request)
@@ -95,10 +113,13 @@ async def face_node_heartbeat(request: Request):
     res = runtime(request).face.heartbeat(node_id)
     if not res.get("ok"):
         return error(res.get("error", "心跳失败"))
+    rt = runtime(request)
     try:
-        res["lib_version"] = await asyncio.to_thread(runtime(request).store.get_face_lib_version)
+        res["lib_version"] = await asyncio.to_thread(rt.store.get_face_lib_version)
     except Exception:  # noqa: BLE001 - 版本读不到不影响心跳
         res["lib_version"] = 0
+    # 2026-12-10：随心跳下发匹配阈值（端侧可按节点覆盖），调阈值不用重新发版。
+    res["match_threshold"] = _resolve_match_threshold(rt.config, node_id)
     return ok(res)
 
 
@@ -142,12 +163,17 @@ async def face_node_lib_post(request: Request):
         return error("需提供 member_id 或可识别的 name")
     sdk_version = (body.get("sdk_version") or "arcsoft_3.0_android").strip()
     node_id = (body.get("node_id") or "").strip()
+    sdk_version = (body.get("sdk_version") or "arcsoft_3.0_android").strip()
+    node_id = (body.get("node_id") or "").strip()
+    image_id = (body.get("image_id") or "").strip()
     res = await asyncio.to_thread(
-        rt.store.add_member_face_feature, member_id, face_feature, sdk_version, node_id)
+        rt.store.add_member_face_feature, member_id, face_feature, sdk_version,
+        node_id, image_id)
     if res.get("action") == "rejected":
         return error(res.get("reason") or "特征被拒", 400)
     return ok({"message": "人脸特征已回写", "member_id": member_id,
-               "action": res.get("action"), "version": res.get("version")})
+               "action": res.get("action"), "already_exists": res.get("already_exists"),
+               "version": res.get("version")})
 
 
 async def face_node_orphans(request: Request):

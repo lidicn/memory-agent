@@ -25,9 +25,12 @@ import time
 from dataclasses import dataclass
 
 _HEARTBEAT_TTL_S = 120.0         # 心跳超时阈值：超过即视为离线并剔除（TV端默认60s心跳，留2倍余量）
-# 节点权重：docker 版 ArcFace 为**主节点**（常开、算力稳），电视端为**副节点**（开机才在）。
-# 拓扑（2026-12-04 出资人定）：主 docker 200 > 手机 100 > 电视 20 > 默认 10。
-_NODE_WEIGHTS = {"docker": 200, "phone": 100, "tv": 20, "default": 10}
+# 节点权重：docker 版 ArcFace 为**主节点**（常开、算力稳），电视端为**副节点**（开机才在），
+# 手机端为**兜底**（IMAGE 模式、`capture_enabled=false` 不产数据、且不宜长期插电常开）。
+# 拓扑（2026-12-04 出资人定主/副；2026-12-10 按端侧反馈把 phone 从 100 降为兜底：
+# 「权重最高却不产生数据，与设计意图相反」）：
+# 主 docker 200 > 副 tv 20 > 兜底 phone 10 = default 10。
+_NODE_WEIGHTS = {"docker": 200, "tv": 20, "phone": 10, "default": 10}
 
 
 @dataclass

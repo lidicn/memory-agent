@@ -720,17 +720,29 @@ class VisionService:
             except (ValueError, TypeError):
                 return 0.0
         name, conf = None, 0.0
+        raw_score, candidate = None, None
         if isinstance(data, dict):
             if data.get("faces"):
                 faces = [f for f in data["faces"] if isinstance(f, dict)]
                 if faces:
                     best_face = max(faces, key=lambda f: _safe_conf(f.get("confidence", 0)))
                     name, conf = best_face.get("name"), _safe_conf(best_face.get("confidence", 0))
+                    raw_score = best_face.get("raw_score")
+                    candidate = best_face.get("candidate")
             else:
                 name, conf = data.get("name"), _safe_conf(data.get("confidence", 0))
+                raw_score = data.get("raw_score")
+                candidate = data.get("candidate")
         if not name or conf < min_conf:
             return None
-        return {"name": name, "confidence": conf, "node": node.node_id, "via": "arcface"}
+        out = {"name": name, "confidence": conf, "node": node.node_id,
+               "via": "arcface"}
+        # 2026-12-10：保留端侧未过阈值的真实分与最像的人，便于「给谁补模板」的分层统计。
+        if isinstance(raw_score, (int, float)):
+            out["raw_score"] = float(raw_score)
+        if candidate:
+            out["candidate"] = str(candidate)
+        return out
 
     def supplement_with_face(
         self, persons_out: list[dict], frame: bytes, room: str,
@@ -768,6 +780,11 @@ class VisionService:
         target["match_confidence"] = res["confidence"]
         target["node"] = res["node"]
         target["member_id"] = name_to_id.get(res["name"])
+        # 2026-12-10：把端侧真实分/候选一并带到事件里（不因 matched 与否丢分）。
+        if isinstance(res.get("raw_score"), (int, float)):
+            target["raw_score"] = float(res["raw_score"])
+        if res.get("candidate"):
+            target["candidate"] = str(res["candidate"])
         return persons_out
 
     # ── 主流程：单房间识别 ────────────────────────────────────────────────
@@ -914,6 +931,10 @@ class VisionService:
                         "name": name, "via": "face", "detail": fp,
                         "match_confidence": score, "member_id": None,
                         "action": "",
+                        **({"raw_score": float(fp["raw_score"])}
+                           if isinstance(fp.get("raw_score"), (int, float)) else {}),
+                        **({"candidate": str(fp["candidate"])}
+                           if fp.get("candidate") else {}),
                     })
                     actions.append(f"{name} 在画面中")
                 action = "；".join(actions) if actions else "未检测到人"
@@ -991,6 +1012,10 @@ class VisionService:
                     "name": name, "via": "face", "detail": fp,
                     "match_confidence": score, "member_id": None,
                     "action": "",  # ArcFace 不提供动作，等 VLM 补充
+                    **({"raw_score": float(fp["raw_score"])}
+                       if isinstance(fp.get("raw_score"), (int, float)) else {}),
+                    **({"candidate": str(fp["candidate"])}
+                       if fp.get("candidate") else {}),
                 })
         # 外观模式（无 TV 人脸）：预载成员档案，用于外观→成员匹配
         members = self.store.list_members() if persons is None else []
@@ -1391,6 +1416,9 @@ class VisionService:
                         "via": "arcface",
                         "match_confidence": res.get("confidence"),
                         "confidence": res.get("confidence"),
+                        **({"raw_score": float(res["raw_score"])}
+                           if isinstance(res.get("raw_score"), (int, float)) else {}),
+                        **({"candidate": str(res["candidate"])} if res.get("candidate") else {}),
                     }],
                     "count": 1,
                     "action": "face_presence",

@@ -330,6 +330,10 @@ class Config:
     # 3s 会让「重启后第一次识别」偶发超时降级；热态实测 ~0.3s，8s 只兜冷启首帧。
     face_node_timeout_s: float = 8.0          # 转发到 Arcface 节点的调用超时（秒）
     face_min_conf: float = 0.6               # 生物识别覆盖 VLM 外观匹配的最低置信度
+    # 端侧「匹配」阈值：随心跳下发（端侧可按节点覆盖），多模板后现场 0.92~1.0，默认 0.8。
+    face_match_threshold: float = 0.8
+    # 按节点覆盖阈值：[{node_id, threshold}]；空=全用 face_match_threshold。
+    face_node_thresholds: List[dict] = field(default_factory=list)
 
     # ── 设备事件 feed（DCD 裁定 20261001-MA-service_token与设备事件feed §二）────
     # Q1=B：独立批量扫描器（不压在感知链路同进程），按周期读 events 表把设备

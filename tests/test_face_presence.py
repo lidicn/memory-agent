@@ -104,3 +104,28 @@ def test_face_presence_tick_skips_disabled_and_no_hit(tmp_path):
     cfg.vision_cameras = [{"room": "房A", "stream": "a", "enabled": True, "light_gate": False}]
     assert v._face_presence_tick() == 0  # 未命中不写
     assert st.presence_history() == []
+
+
+def test_face_presence_keeps_raw_score(tmp_path):
+    """识别结果命中时也要把 raw_score/candidate 带进事件，不因 matched 与否丢分。"""
+    from memory_agent.vision_service import VisionService
+
+    st = _store(tmp_path)
+    st.create_member("P1")
+    cfg = Config()
+    cfg.vision_cameras = [{"room": "房R", "stream": "s", "enabled": True, "light_gate": False}]
+    v = object.__new__(VisionService)
+    v.config = cfg
+    v.store = st
+    v.face = object()
+    v._face_presence_last = {}
+    v.room_light_state = lambda room, cam: {"gate_on": True}
+    v.fetch_frame = lambda stream: (b"jpeg", 10)
+    v.recognize_face = lambda frame, room, min_conf=None: {
+        "name": "P1", "confidence": 0.9, "node": "n", "via": "arcface",
+        "raw_score": 0.55, "candidate": "P1"}
+    assert v._face_presence_tick() == 1
+    ev = [e for e in st.list_behavior_events(limit=5) if e["room"] == "房R"][0]
+    p = ev["persons"][0]
+    assert p.get("raw_score") == 0.55
+    assert p.get("candidate") == "P1"

@@ -243,6 +243,7 @@ CREATE TABLE IF NOT EXISTS member_face_features (
     feature_hash TEXT NOT NULL,
     sdk_version  TEXT NOT NULL,
     source_node  TEXT DEFAULT '',
+    image_id     TEXT NOT NULL DEFAULT '',
     created_at   TEXT NOT NULL,
     UNIQUE(member_id, sdk_version, feature_hash)
 );
@@ -1338,6 +1339,14 @@ class Store:
                         (str(_cur_ver),))
             except Exception as _exc:  # noqa: BLE001 - 迁移失败不阻断启动
                 print(f"[Store] face_lib_changelog_base 初始化异常: {_exc}")
+            # 2026-12-10：人脸模板补 image_id（端侧回传的「这条特征来自哪张图」引用；MA 不存图本体）。
+            try:
+                conn.execute(
+                    "ALTER TABLE member_face_features ADD COLUMN "
+                    "image_id TEXT NOT NULL DEFAULT ''")
+            except Exception as _exc:  # noqa: BLE001
+                if "duplicate column" not in str(_exc).lower():
+                    print(f"[Store] member_face_features.image_id 列迁移异常: {_exc}")
             # 增量迁移：已存在库补列（CREATE TABLE IF NOT EXISTS 不会改旧表）
             # v0.5 记忆统一入库：agent_memories 增加来源字段 source（缺省 'ma' 视为本服务原生）
             try:
@@ -4454,9 +4463,14 @@ class Store:
 
     def add_member_face_feature(self, member_id: str, feature: str,
                                 sdk_version: str = "arcsoft_3.0_android",
-                                source_node: str = "") -> dict:
+                                source_node: str = "",
+                                image_id: str = "") -> dict:
         """上行一条人脸模板：幂等（同 feature_hash 不重复）、每人上限 6 条按 created_at 淘汰最旧、
-        version 单调递增。返回 {ok, action: created|appended|duplicate|rejected, member_id, version, reason}。"""
+        version 单调递增。返回 {ok, action: created|appended|duplicate|rejected, already_exists, member_id, version, reason}。
+
+        2026-12-10：按 (member_id, sdk_version, sha256(face_feature)) 去重（同名同特征只存一条），
+        重复上传返回 action=duplicate 且 already_exists=True、不新增版本；image_id 只存端侧回传的图片引用，
+        MA 不存图本体。"""
         import hashlib
         feature = (feature or "").strip()
         sdk_version = (sdk_version or "arcsoft_3.0_android").strip()
@@ -4472,16 +4486,19 @@ class Store:
                 "SELECT 1 FROM member_face_features WHERE member_id=? AND sdk_version=? AND feature_hash=?",
                 (member_id, sdk_version, h)).fetchone()
             if dup:
-                return {"ok": True, "action": "duplicate", "member_id": member_id,
+                return {"ok": True, "action": "duplicate", "already_exists": True,
+                        "member_id": member_id,
                         "version": self._face_lib_version_get(conn)}
             cnt = conn.execute("SELECT COUNT(*) c FROM member_face_features WHERE member_id=?",
                                (member_id,)).fetchone()["c"]
             action = "appended" if cnt > 0 else "created"
             now = now_local(self.tz_offset_hours).isoformat()
             conn.execute(
-                "INSERT INTO member_face_features(id,member_id,feature,feature_hash,sdk_version,source_node,created_at) "
-                "VALUES(?,?,?,?,?,?,?)",
-                ("mff_" + h[:20], member_id, feature, h, sdk_version, source_node, now))
+                "INSERT INTO member_face_features"
+                "(id,member_id,feature,feature_hash,sdk_version,source_node,image_id,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                ("mff_" + h[:20], member_id, feature, h, sdk_version, source_node,
+                 (image_id or "").strip(), now))
             conn.execute("UPDATE members SET face_feature=?, updated_at=? WHERE id=?", (feature, now, member_id))
             rows = conn.execute("SELECT id FROM member_face_features WHERE member_id=? ORDER BY created_at DESC",
                                 (member_id,)).fetchall()
@@ -4489,7 +4506,8 @@ class Store:
                 conn.execute("DELETE FROM member_face_features WHERE id=?", (r["id"],))
             ver = self._bump_face_lib_version(conn)
             self._face_changelog_add(conn, ver, member_id, "upsert", now)
-            return {"ok": True, "action": action, "member_id": member_id, "version": ver}
+            return {"ok": True, "action": action, "already_exists": False,
+                    "member_id": member_id, "version": ver}
 
     def set_member_face_feature(self, member_id: str, face_feature: str,
                                 sdk_version: str = "arcsoft_3.0_android", source_node: str = "") -> bool:
@@ -4623,7 +4641,8 @@ class Store:
             total = 0
             for m in mrows:
                 feats = conn.execute(
-                    "SELECT id, sdk_version, source_node, created_at, length(feature) AS feature_len "
+                    "SELECT id, sdk_version, source_node, image_id, created_at, "
+                    "length(feature) AS feature_len "
                     "FROM member_face_features WHERE member_id=? ORDER BY created_at DESC",
                     (m["id"],)).fetchall()
                 total += len(feats)
@@ -4677,12 +4696,35 @@ class Store:
         with self._lock:
             return self._face_lib_version_get(conn)
 
-    def get_face_lib(self, since: int = 0) -> dict:
-        """节点下行：{version, sdk_version, feature_len, members:[{member_id,name,face_feature,updated_at,features:[...]}], deleted:[member_id]}。
+    def _face_member_payload(self, conn, mid: str, name: str,
+                             face_feature: str, updated_at: str) -> dict:
+        """构造单个成员的下行 payload：模板按 feature_hash 去重、带 image_id 与 templates_count。"""
+        feats = conn.execute(
+            "SELECT feature, feature_hash, sdk_version, source_node, image_id, created_at "
+            "FROM member_face_features WHERE member_id=? ORDER BY created_at DESC", (mid,)).fetchall()
+        seen: set[str] = set()
+        items: list[dict] = []
+        for f in feats:
+            h = f["feature_hash"] or ""
+            if h and h in seen:
+                continue
+            seen.add(h)
+            items.append({k: f[k] for k in
+                          ("feature", "sdk_version", "source_node", "image_id", "created_at")})
+        return {
+            "member_id": mid, "name": name, "face_feature": face_feature,
+            "updated_at": updated_at,
+            "templates_count": len(items),
+            "feature_len": self.FACE_FEATURE_LEN,
+            "features": items,
+        }
 
-        since<=0 或 since 早于变更日志起点（base）→ 全量下发；
-        since>=base → 只回 since 之后有变更的成员（upsert 的最新态）与被删成员 id（tombstone）。
-        删除/清空以 tombstone 下发，节点据此删本地对应成员人脸。members[].face_feature 仍保留单字段镜像（兼容旧节点）。
+    def get_face_lib(self, since: int = 0) -> dict:
+        """节点下行：{version, sdk_version, feature_len, members:[...], deleted:[member_id]}。
+
+        members[] 每人带 templates_count / feature_len / features[]（每条含 image_id，端侧可回指「哪张图」）；
+        模板按 feature_hash 去重，保证「每条特征唯一」。since<=0 或早于变更日志起点→全量，
+        since>=base→只回 since 之后有变更的成员与被删成员 tombstone。
         """
         conn = self.connect()
         with self._lock:
@@ -4709,14 +4751,8 @@ class Store:
                     if not m or not m["face_feature"]:
                         deleted.append(mid)  # 已删或已清空：按 tombstone 下发
                         continue
-                    feats = conn.execute(
-                        "SELECT feature, sdk_version, source_node, created_at FROM member_face_features "
-                        "WHERE member_id=? ORDER BY created_at DESC", (mid,)).fetchall()
-                    members.append({
-                        "member_id": m["id"], "name": m["name"],
-                        "face_feature": m["face_feature"], "updated_at": m["updated_at"],
-                        "features": [dict(f) for f in feats],
-                    })
+                    members.append(self._face_member_payload(
+                        conn, m["id"], m["name"], m["face_feature"], m["updated_at"]))
                 return {"version": ver, "sdk_version": "arcsoft_3.0_android",
                         "feature_len": self.FACE_FEATURE_LEN, "members": members,
                         "deleted": deleted}
@@ -4724,16 +4760,8 @@ class Store:
             mrows = conn.execute(
                 "SELECT id, name, face_feature, updated_at FROM members "
                 "WHERE face_feature IS NOT NULL AND face_feature != ''").fetchall()
-            members = []
-            for m in mrows:
-                feats = conn.execute(
-                    "SELECT feature, sdk_version, source_node, created_at FROM member_face_features "
-                    "WHERE member_id=? ORDER BY created_at DESC", (m["id"],)).fetchall()
-                members.append({
-                    "member_id": m["id"], "name": m["name"],
-                    "face_feature": m["face_feature"], "updated_at": m["updated_at"],
-                    "features": [dict(f) for f in feats],
-                })
+            members = [self._face_member_payload(
+                conn, m["id"], m["name"], m["face_feature"], m["updated_at"]) for m in mrows]
             return {"version": ver, "sdk_version": "arcsoft_3.0_android",
                     "feature_len": self.FACE_FEATURE_LEN, "members": members, "deleted": []}
 
