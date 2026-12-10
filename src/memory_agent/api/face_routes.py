@@ -20,9 +20,22 @@ from __future__ import annotations
 import asyncio
 import secrets
 from starlette.requests import Request
+from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from ..startup_health import get_state
 from .deps import error, json_body, ok, require_user, runtime
+
+
+def _require_device_ready():
+    """DB 未 ready（starting/db_check）时给设备端返回 503+Retry-After，
+    避免启动期表还没建就抛 `no such table` 500（节点侧按 Retry-After 重试即可）。"""
+    st = get_state()
+    if st != "ready":
+        return JSONResponse(
+            {"ok": False, "error": "DB 初始化中，请稍后重试", "stage": st},
+            status_code=503, headers={"Retry-After": "10"})
+    return None
 
 
 def _check_device_token(request: Request) -> bool:
@@ -37,6 +50,9 @@ def _check_device_token(request: Request) -> bool:
 def _require_device(request: Request):
     if not _check_device_token(request):
         return error("无效的设备令牌", 401)
+    wait = _require_device_ready()
+    if wait:
+        return wait
     return None
 
 

@@ -563,6 +563,43 @@ async def debug_tasks(request: Request):
     return ok(task_registry.status())
 
 
+def collect_thread_stacks(limit: int = 12) -> dict:
+    """只读采集本进程所有线程的 Python 调用栈 + 每线程累计 CPU 秒。
+
+    用于定位后台 CPU 占用线程（免装 py-spy）：CPU 占用高的线程会排在前面，
+    其 stack 显示它卡在哪个函数。"""
+    import sys
+    import threading
+
+    frames = sys._current_frames()
+    names = {t.ident: t.name for t in threading.enumerate()}
+    hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    out = []
+    for tid, frame in frames.items():
+        cpu = None
+        try:
+            parts = open("/proc/self/task/%s/stat" % tid).read().split()
+            cpu = round((int(parts[13]) + int(parts[14])) / hz, 2)
+        except Exception:  # noqa: BLE001
+            pass
+        out.append({
+            "tid": tid,
+            "name": names.get(tid, "?"),
+            "cpu_sec": cpu,
+            "stack": [s.strip() for s in traceback.format_stack(frame, limit=limit)],
+        })
+    out.sort(key=lambda x: (x["cpu_sec"] or 0), reverse=True)
+    return {"threads": out, "count": len(out)}
+
+
+async def debug_thread_stacks(request: Request):
+    """只读：dump 所有线程 Python 栈（管理员），用于定位后台 CPU 占用线程。"""
+    _, err = require_admin(request)
+    if err:
+        return err
+    return ok(collect_thread_stacks())
+
+
 ROUTES = [
     # 调试令牌（管理员）
     Route("/api/debug/tokens", debug_list_tokens, methods=["GET"]),
@@ -575,4 +612,5 @@ ROUTES = [
     Route("/api/debug/llm/run/{run_id}/abort", debug_abort, methods=["POST"]),
     # 后台任务观测
     Route("/api/debug/tasks", debug_tasks, methods=["GET"]),
+    Route("/api/debug/thread_stacks", debug_thread_stacks, methods=["GET"]),
 ]
