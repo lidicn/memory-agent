@@ -47,7 +47,7 @@ __all__ = [
 
 KNOWN_INTENTS = ("device_usage", "compare", "anomaly", "presence", "routine", "arrival")
 KNOWN_OBJECT_TYPES = ("device", "room", "activity", "person", "whole_house")
-KNOWN_METRICS = ("duration", "count", "numeric_sum", "state_share", "none")
+KNOWN_METRICS = ("duration", "count", "numeric_sum", "state_share", "distinct_states", "none")
 KNOWN_TIME_WINDOWS = (
     "today", "yesterday", "last_7_days", "last_30_days", "week_over_week", "custom",
 )

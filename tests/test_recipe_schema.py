@@ -474,7 +474,7 @@ class TestKnownEnumerations(unittest.TestCase):
     def test_known_metrics(self):
         metrics = rs.list_known_metrics()
         self.assertTrue(metrics)
-        self.assertEqual(metrics, ["duration", "count", "numeric_sum", "state_share", "none"])
+        self.assertEqual(metrics, ["duration", "count", "numeric_sum", "state_share", "distinct_states", "none"])
         self.assertIn("none", metrics)
 
     def test_returns_fresh_list_each_call(self):

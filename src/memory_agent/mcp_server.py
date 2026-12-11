@@ -1174,6 +1174,7 @@ def _build_server():
         on_states: str = "",
         debounce_seconds: int = 5,
         include_timeline: bool = True,
+        include_telemetry: bool = False,
     ) -> dict:
         """设备用量统计：总开启时长、开关次数、平均单次时长、每日分布、时间线。
 
@@ -1182,6 +1183,9 @@ def _build_server():
         climate 的 heat/cool、media_player 的 playing 都会被正确判定为「开启」。
 
         定位方式二选一：传 entity_id（可逗号分隔多个），或用 query/room/category 语义定位。
+        ``include_telemetry`` 默认 False：语义定位会排除 sensor/binary_sensor 等遥测/存在类实体
+        （防止照度/人体被当开关）；仅当明确要统计游戏机等遥测实体时才传 True。
+        游戏时长正路仍用模板 ``xbox_game_time``（in_game 口径）。
         """
         rt = get_runtime()
         try:
@@ -1197,6 +1201,7 @@ def _build_server():
                 on_states,
                 debounce_seconds,
                 include_timeline,
+                include_telemetry,
             )
         except Exception as e:
             return {"ok": False, "error": {"code": "INTERNAL", "message": str(e),
@@ -2039,7 +2044,7 @@ def _build_server():
 
         - intent: 意图类型（device_usage/compare/anomaly/presence/routine/arrival）
         - object_type: 对象类型（device/room/activity/person/whole_house）
-        - metric: 指标类型（duration/count/numeric_sum/state_share/none）
+        - metric: 指标类型（duration/count/numeric_sum/state_share/distinct_states/none）
         - time_window: 时间窗口（today/yesterday/last_7_days/last_30_days/week_over_week/custom）
         - tool_sequence: 工具调用序列，如 [{"tool_name":"get_device_usage","params":{"query":"{entity_id}","days":7}}]
         - confidence: 置信度 0-1

@@ -9,7 +9,27 @@ from .models import Intent, InsightConfig, QuestionPlan, TimeRange, fmt_ts
 from .parser.entity import EntityResolver
 from .parser.timeframe import parse_timeframe, resolve_range, strip_time_text
 
-__all__ = ["NLQueryEngine", "detect_intent"]
+__all__ = ["NLQueryEngine", "detect_intent", "match_game_template"]
+
+
+def match_game_template(question: str) -> str:
+    """游戏类问题 → 模板 id（链主 #W18：只改推荐，不改变执行语义）。
+
+    - 「游戏名 / 玩了什么游戏 / 游戏记录」→ ``game_title_daily``
+    - 「游戏时长 / 玩了多久 / xbox 玩了多久」→ ``xbox_game_time``
+    """
+    t = str(question or "").lower()
+    if not t:
+        return ""
+    if not any(w in t for w in ("游戏", "xbox", "主机", "游戏机")):
+        return ""
+    if any(w in t for w in ("游戏名", "什么游戏", "哪个游戏", "玩了什么",
+                            "玩什么", "游戏记录", "游戏列表")):
+        return "game_title_daily"
+    if any(w in t for w in ("多久", "时长", "时间", "玩了", "玩")):
+        return "xbox_game_time"
+    return "xbox_game_time"
+
 
 # (意图, 正则) —— 顺序即优先级
 _INTENT_PATTERNS: Tuple[Tuple[str, str], ...] = (
@@ -116,20 +136,32 @@ class NLQueryEngine:
         query = " ".join(query.split())
         entity_ids = self.resolver.resolve_ids(room=room, query=query)
         activity = self._match_activity(text)
-        recommended_tool = _INTENT_TO_TOOL.get(intent, "")
         # 审计修复（BUG-7）：plan.days 与 time_range.days 对齐，
         # 避免顶层 days=2 与 time_range.days=1.0（"昨天"）语义冲突。
         # time_range 解析成功时用其天数（向上取整），否则用传入默认值。
         effective_days = int(tf.days) if tf and tf.days > 0 else days
         if tf and tf.days > 0 and tf.days != int(tf.days):
             effective_days = int(tf.days) + 1  # 非整数天向上取整，保证覆盖
+        # 链主 #W18：游戏类问题路由到模板（推荐 run_analysis_template + template_id），
+        # 不改变既有执行语义；其余意图仍走 _INTENT_TO_TOOL。
+        game_tpl = match_game_template(text)
+        if game_tpl:
+            recommended_tool = "run_analysis_template"
+        else:
+            recommended_tool = _INTENT_TO_TOOL.get(intent, "")
+        params: Dict[str, Any] = {"has_room": bool(room), "has_query": bool(query)}
+        hints = list(_ROUTE_HINTS.get(intent, []))
+        if game_tpl:
+            params.update({"template_id": game_tpl, "days": effective_days,
+                           "game_route": True})
+            hints.insert(0, "试试：run_analysis_template(template_id='%s')" % game_tpl)
         return QuestionPlan(
             question=text, intent=intent, route=route, room=room, query=query,
             entity_ids=entity_ids, days=effective_days, activity=activity,
             recommended_tool=recommended_tool,
             time_range=tf,
-            hints=list(_ROUTE_HINTS.get(intent, [])),
-            params={"has_room": bool(room), "has_query": bool(query)})
+            hints=hints,
+            params=params)
 
     @staticmethod
     def _match_activity(text: str) -> str:

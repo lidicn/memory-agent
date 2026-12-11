@@ -19,7 +19,7 @@ class EntityQuery:
     pattern: str    # 匹配模式：exact, range, contains, regex
     value: Any      # 期望值
     time_range: str = ""  # 时间范围：HH:MM-HH:MM, 或 relative:now-2h
-    metric: str = "duration"  # 指标：duration | count | numeric_sum | state_share
+    metric: str = "duration"  # 指标：duration | count | numeric_sum | state_share | distinct_states
     logical_id: str = ""  # 逻辑设备引用（v0.2 身份层）：优先于 entity_id 解析，
     #                      解析失败时回落 entity_id，兼容存量模板
 
@@ -184,6 +184,37 @@ BUILTIN_INSIGHTS: list[BehaviorInsight] = [
         default_days=2,
         interpretation="在 {window} 内，Xbox 实际游戏约 {total_human}"
                        "（口径：主机自报 in_game=on；HDMI 3 输入在位另算，见 xbox_daily_usage）。",
+        created_at=datetime.now().isoformat(),
+        updated_at=datetime.now().isoformat()
+    ),
+    BehaviorInsight(
+        id="game_title_daily",
+        name="当天玩过的游戏名（now_playing）",
+        description="列出窗口内 `sensor.*_now_playing` 出现过的游戏名及首末时间/次数"
+                    "（数据源＝采集重入修复后的事件 new_state）；回答「昨天玩了什么游戏」。"
+                    "游戏时长仍用 xbox_game_time（in_game 口径），本模板只列游戏名。",
+        category="media",
+        entities=[
+            EntityQuery(
+                entity_id="sensor.ke_ting_goluckyjupiter1_now_playing",
+                attribute="new_state",
+                pattern="any",
+                value="",
+                time_range="",
+                metric="distinct_states"
+            )
+        ],
+        pattern="now_playing 的 state 为游戏名 ⇒ 该时段在玩这款游戏（unknown/unavailable 表示未在玩）",
+        confidence=0.9,
+        sample_days=7,
+        nr_condition="""
+// 取 new_state 序列，剔除 unknown/unavailable/none，按游戏名聚合首末时间与次数
+""".strip(),
+        nr_action="""
+// 统计/播报当天玩过的游戏名；游戏时长另用 xbox_game_time（⛔ 不混用 HDMI3 在位）
+""".strip(),
+        default_days=1,
+        interpretation="在 {window} 内出现的游戏名：{values}",
         created_at=datetime.now().isoformat(),
         updated_at=datetime.now().isoformat()
     ),
@@ -524,6 +555,43 @@ def _numeric_sum(rt, ins, eq, start_iso: str, end_iso: str) -> dict:
     return {"entity_id": eq.entity_id, "unit": "", "total_value": round(total, 2), "by_day_value": by_day}
 
 
+def _distinct_states(ins, eid: str, start_iso: str, end_iso: str) -> dict:
+    """metric=distinct_states：列出窗口内出现过的非空状态值（如游戏名）及首末时间/次数。
+
+    2026-12-11（链主 #W18）：now_playing 的可用信息在 ``new_state`` 里（游戏名），
+    duration/count 都表达不了「玩了什么游戏」，故新增本指标供 game_title_daily 使用。
+    """
+    rows = ins.store.query_events(start_iso, end_iso, entities=[eid], limit=2000, order="asc")
+    skip = {"", "unknown", "unavailable", "none", "null"}
+    seen: dict = {}
+    by_day: dict = {}
+    for r in rows:
+        value = str(r.get("new_state") or "").strip()
+        if not value or value.lower() in skip:
+            continue
+        ts = str(r.get("ts") or "")
+        rec = seen.get(value)
+        if rec is None:
+            seen[value] = {"value": value, "count": 1, "first_ts": ts, "last_ts": ts}
+        else:
+            rec["count"] += 1
+            if ts:
+                if not rec["first_ts"] or ts < rec["first_ts"]:
+                    rec["first_ts"] = ts
+                if not rec["last_ts"] or ts > rec["last_ts"]:
+                    rec["last_ts"] = ts
+        if ts:
+            by_day.setdefault(ts[:10], set()).add(value)
+    values = sorted(seen.values(), key=lambda x: x.get("last_ts") or "", reverse=True)
+    return {
+        "entity_id": eid,
+        "distinct": [v["value"] for v in values],
+        "values": values,
+        "count": len(values),
+        "by_day": {d: sorted(vs) for d, vs in sorted(by_day.items())},
+    }
+
+
 def _resolve_entities(identity, eq) -> list[str]:
     """把 EntityQuery 解析为按优先级排序的 entity_id 列表（主优先，其余为故障转移候选）。
 
@@ -560,6 +628,8 @@ def _compute_entity(rt, ins, eq, metric: str, eid: str,
         # 保持 5 参调用形态以兼容既有 monkeypatch。
         eq_for = replace(eq, entity_id=eid) if eid != eq.entity_id else eq
         return _numeric_sum(rt, ins, eq_for, start_iso, end_iso)
+    if metric == "distinct_states":
+        return _distinct_states(ins, eid, start_iso, end_iso)
     return {"error": f"不支持的 metric: {metric}"}
 
 
@@ -861,6 +931,11 @@ def _build_summary(tpl, entities_out, window_label: str) -> str:
             else:
                 parts.append(f"{e['friendly_name']} 累计数值 {res.get('total_value', 0)}")
                 ctx.setdefault("total_value", res.get("total_value", 0))
+        elif metric == "distinct_states":
+            vals = res.get("distinct") or []
+            shown = "、".join(str(v) for v in vals) if vals else "无"
+            parts.append(f"{e['friendly_name']} 出现：{shown}")
+            ctx.setdefault("values", shown)
     body = "；".join(parts)
     interp = (tpl.interpretation or "").strip()
     if interp:

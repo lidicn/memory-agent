@@ -609,11 +609,16 @@ class InsightService:
     def device_usage(self, entity_id: str = "", room: str = "", category: str = "",
                      query: str = "", days: int = 7, start: str = "", end: str = "",
                      on_states: str = "", debounce_seconds: Optional[int] = None,
-                     include_timeline: bool = True) -> Dict[str, Any]:
+                     include_timeline: bool = True,
+                     include_telemetry: bool = False) -> Dict[str, Any]:
         """设备用量（状态配对 / 跨窗口截断 / 去抖 / 时间线均在服务端算好）。
 
         Q-B 异名切换：从委托 legacy 改为调用 ``self.core.device_usage``（BehaviorService 新实现）。
         入参与返回结构与 legacy 完全兼容；门面负责时间范围解析与实体定位。
+
+        ``include_telemetry=False``（默认）：语义定位时排除 sensor/binary_sensor 等遥测/存在类实体，
+        避免照度/人体被当开关统计。**仅当明确要统计游戏机等遥测实体时**才传 True（显式 opt-in），
+        ⛔ 不默认放开（2026-12-11 链主 #W18 口径；游戏时长正路仍是模板 ``xbox_game_time``）。
         """
         from .utils import DEFAULT_DEBOUNCE_SECONDS
         if debounce_seconds is None:
@@ -627,14 +632,14 @@ class InsightService:
             # 审计修复（BUG-4）：room 定位默认排除遥测/存在类实体（sensor/binary_sensor 等），
             # 否则照度传感器、人体存在传感器会被当开关设备统计时长。
             # 显式传 category="telemetry" 或 category="presence" 时不过滤。
-            if not category:
+            if not category and not include_telemetry:
                 found = [e for e in found if not self.resolver.is_telemetry(e.entity_id)]
             # 审计修复（BUG-1）：query 无命中时降级——尝试 only_enabled=False + 分词匹配，
             # 避免「书房电脑」因 only_enabled 或子串匹配过严而返回空列表。
             if not found and query:
                 found = self.resolver.resolve(room=room, category=category,
                                               query=query, only_enabled=False)
-                if not category:
+                if not category and not include_telemetry:
                     found = [e for e in found if not self.resolver.is_telemetry(e.entity_id)]
             entity_ids = [e.entity_id for e in found]
         else:
