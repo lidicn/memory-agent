@@ -552,11 +552,15 @@ class InsightService:
         on_states: str = "",
         debounce_seconds: int = DEFAULT_DEBOUNCE_SECONDS,
         include_timeline: bool = True,
+        include_telemetry: bool = False,
     ) -> dict:
         """按设备统计开启时长 / 开关次数 / 每日分布。
 
         不再要求调用方手动对时间戳做差 —— 状态配对、跨窗口截断、
         去抖、跨天拆分都在这里算好。
+
+        ``include_telemetry``：仅为保持「门面形参与 legacy 逐字一致」的对外形状而保留；
+        legacy 引擎本身不做语义定位的遥测过滤开关（该过滤在新 core 路径实现），此处不解释该值。
         """
         start_iso, end_iso, meta = self.resolve_range(days, start, end)
 
