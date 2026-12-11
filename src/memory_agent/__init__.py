@@ -12,8 +12,9 @@
 #   1.3.4 = faceid 在场采集（MA 自己 ArcFace 周期识别三路摄像头→behavior_events）+ 在场时间线查询 + 成员页出现记录；
 #   1.3.5 = 多模板与分数口径对齐（lib 去重+templates_count+image_id、raw_score/candidate 保留、心跳下发 match_threshold、phone 降为兜底）；
 #   1.3.6 = 启动期设备端点 503 就绪门 + 只读线程栈调试端点（/api/debug/thread_stacks，定位后台 CPU 占用，免装 py-spy）；
+#   1.3.7 = now_playing 重入采集（`*_now_playing` 的 unknown/unavailable 也更新 prev，使未知→游戏名/游戏名→游戏名都落事件）；
 #   1.3.x 继续修洞察/faceid 查询与洞察层，1.4.0 = Arcface 接摄像头 + 节点自动路由（全屋覆盖）。
-PLAN_VERSION = "1.3.6"
+PLAN_VERSION = "1.3.7"
 
 
 def _resolve_version() -> str:

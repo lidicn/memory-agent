@@ -106,6 +106,9 @@ class Config:
     data_retention_days: int = 90  # 数据保留天数
     data_retention_interval_seconds: int = 86400  # 保留期清理的重跑间隔（MA-35：原来只在启动跑一次）
     first_run_lookback_hours: int = 24  # 首次采集回溯窗口，避免起点=当前时刻导致采到 0 条
+    # 采集重入白名单（glob）：这些实体的 unknown/unavailable 也更新 prev_state，
+    # 使「unknown/unavailable → 具体值（如游戏名）」「值→值」都落事件；默认只对 now_playing 类生效。
+    collect_reentry_entities: List[str] = field(default_factory=lambda: ["*_now_playing"])
 
     # ── 记忆研究员（v0.8：定向洞察 LLM 生成）全局安全闸 ─────────────────────
     researcher_enabled: bool = False                  # 总开关（默认关，v0.7.5 收口后开启）

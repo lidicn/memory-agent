@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import json
 import time
 from datetime import datetime, timedelta
@@ -577,12 +578,21 @@ class CollectService:
         events: list[dict] = []
         prev_state = str(prev_state).strip() if prev_state is not None else None
         prev_attrs: dict = prev_attrs if isinstance(prev_attrs, dict) else {}
+        # 2026-12-11（链主 #W17）：now_playing 这类实体常态是 unknown/unavailable，只有游戏名
+        # 短暂出现。旧逻辑对 SKIP 态直接 continue、prev_state 停在旧游戏名，导致「同一个游戏
+        # 再次出现」被判为无变化而不落事件。对 collect_reentry_entities（glob）命中的实体，
+        # SKIP 态也更新 prev_state，使「unknown/unavailable → 游戏名」「游戏名 → 游戏名」都成事件。
+        reentry_patterns = getattr(self.config, "collect_reentry_entities", None) or []
+        track_reentry = any(
+            fnmatch.fnmatch(entity_id, pat) for pat in reentry_patterns if pat)
 
         for record in records:
             if not isinstance(record, dict):
                 continue
             state = str(record.get("state", "")).strip()
             if state.lower() in SKIP_STATES:
+                if track_reentry:
+                    prev_state, prev_attrs = state, (record.get("attributes") or {})
                 continue
             attrs = record.get("attributes") or {}
             # 首个有效状态也要记一条（old_state 取 prev，可能为 None/空前态）：
