@@ -244,6 +244,8 @@ CREATE TABLE IF NOT EXISTS member_face_features (
     sdk_version  TEXT NOT NULL,
     source_node  TEXT DEFAULT '',
     image_id     TEXT NOT NULL DEFAULT '',
+    quality      REAL,
+    image_sha256 TEXT NOT NULL DEFAULT '',
     created_at   TEXT NOT NULL,
     UNIQUE(member_id, sdk_version, feature_hash)
 );
@@ -1347,6 +1349,18 @@ class Store:
             except Exception as _exc:  # noqa: BLE001
                 if "duplicate column" not in str(_exc).lower():
                     print(f"[Store] member_face_features.image_id 列迁移异常: {_exc}")
+            # 2026-12-12 P1：人脸库升级「图+特征+quality」三件套——补 quality 与 image_sha256。
+            # 图本体落 /data/face_images/<sha>.jpg（API 层写），DB 只存引用；缺省 NULL/'' 兼容旧行、旧节点。
+            for _col, _ddl in (
+                ("quality", "ALTER TABLE member_face_features ADD COLUMN quality REAL"),
+                ("image_sha256",
+                 "ALTER TABLE member_face_features ADD COLUMN image_sha256 TEXT NOT NULL DEFAULT ''"),
+            ):
+                try:
+                    conn.execute(_ddl)
+                except Exception as _exc:  # noqa: BLE001
+                    if "duplicate column" not in str(_exc).lower():
+                        print(f"[Store] member_face_features.{_col} 列迁移异常: {_exc}")
             # 增量迁移：已存在库补列（CREATE TABLE IF NOT EXISTS 不会改旧表）
             # v0.5 记忆统一入库：agent_memories 增加来源字段 source（缺省 'ma' 视为本服务原生）
             try:
@@ -4464,7 +4478,9 @@ class Store:
     def add_member_face_feature(self, member_id: str, feature: str,
                                 sdk_version: str = "arcsoft_3.0_android",
                                 source_node: str = "",
-                                image_id: str = "") -> dict:
+                                image_id: str = "",
+                                quality: float | None = None,
+                                image_sha256: str = "") -> dict:
         """上行一条人脸模板：幂等（同 feature_hash 不重复）、每人上限 6 条按 created_at 淘汰最旧、
         version 单调递增。返回 {ok, action: created|appended|duplicate|rejected, already_exists, member_id, version, reason}。
 
@@ -4493,12 +4509,19 @@ class Store:
                                (member_id,)).fetchone()["c"]
             action = "appended" if cnt > 0 else "created"
             now = now_local(self.tz_offset_hours).isoformat()
+            _q = None
+            try:
+                if quality is not None:
+                    _q = max(0.0, min(1.0, float(quality)))
+            except (TypeError, ValueError):
+                _q = None
             conn.execute(
                 "INSERT INTO member_face_features"
-                "(id,member_id,feature,feature_hash,sdk_version,source_node,image_id,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?)",
+                "(id,member_id,feature,feature_hash,sdk_version,source_node,image_id,"
+                "quality,image_sha256,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
                 ("mff_" + h[:20], member_id, feature, h, sdk_version, source_node,
-                 (image_id or "").strip(), now))
+                 (image_id or "").strip(), _q, (image_sha256 or "").strip(), now))
             conn.execute("UPDATE members SET face_feature=?, updated_at=? WHERE id=?", (feature, now, member_id))
             rows = conn.execute("SELECT id FROM member_face_features WHERE member_id=? ORDER BY created_at DESC",
                                 (member_id,)).fetchall()
@@ -4700,7 +4723,8 @@ class Store:
                              face_feature: str, updated_at: str) -> dict:
         """构造单个成员的下行 payload：模板按 feature_hash 去重、带 image_id 与 templates_count。"""
         feats = conn.execute(
-            "SELECT feature, feature_hash, sdk_version, source_node, image_id, created_at "
+            "SELECT feature, feature_hash, sdk_version, source_node, image_id, "
+            "quality, image_sha256, created_at "
             "FROM member_face_features WHERE member_id=? ORDER BY created_at DESC", (mid,)).fetchall()
         seen: set[str] = set()
         items: list[dict] = []
@@ -4709,8 +4733,11 @@ class Store:
             if h and h in seen:
                 continue
             seen.add(h)
-            items.append({k: f[k] for k in
-                          ("feature", "sdk_version", "source_node", "image_id", "created_at")})
+            item = {k: f[k] for k in
+                    ("feature", "sdk_version", "source_node", "image_id",
+                     "quality", "image_sha256", "created_at")}
+            # P1：下行带 quality + image_sha256；图本体由 API 层按 sha 从 /data/face_images 内联 image_b64 下发。
+            items.append(item)
         return {
             "member_id": mid, "name": name, "face_feature": face_feature,
             "updated_at": updated_at,

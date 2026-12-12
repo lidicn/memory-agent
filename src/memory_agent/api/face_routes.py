@@ -18,6 +18,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import os
 import secrets
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -25,6 +28,66 @@ from starlette.routing import Route
 
 from ..startup_health import get_state
 from .deps import error, json_body, ok, require_user, runtime
+
+
+# ── P1 人脸三件套（图+特征+quality）：裁剪图落盘 / 下行内联 ──────────────────────
+# 图是敏感数据：仅落本机卷 /data/face_images、由设备令牌或登录用户经下行内联取用，
+# ⛔ 不进文档/日志；DB 只存 image_sha256 引用，备份（DB 快照）不搬运原图。
+_FACE_IMG_MAX_BYTES = 512 * 1024
+
+
+def _face_images_dir(rt) -> str:
+    base = getattr(getattr(rt, "config", None), "data_dir", "") or "/data"
+    d = os.path.join(base, "face_images")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _save_face_image(rt, image_b64: str) -> str:
+    """解码 base64 裁剪图 → /data/face_images/<sha256>.jpg，返回 sha256；无效返回 ''。"""
+    s = (image_b64 or "").strip()
+    if not s:
+        return ""
+    if s.startswith("data:") and "," in s:
+        s = s.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(s)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not raw or len(raw) > _FACE_IMG_MAX_BYTES:
+        return ""
+    sha = hashlib.sha256(raw).hexdigest()
+    try:
+        path = os.path.join(_face_images_dir(rt), sha + ".jpg")
+        if not os.path.exists(path):
+            with open(path, "wb") as f:
+                f.write(raw)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[face_lib] 存人脸裁剪图失败: {exc}")
+        return ""
+    return sha
+
+
+def _attach_face_images(rt, res: dict) -> dict:
+    """下行 payload 内联 image_b64：按每条模板的 image_sha256 读落盘图（API 层、锁外做）。"""
+    try:
+        base = None
+        for m in res.get("members") or []:
+            for it in m.get("features") or []:
+                sha = (it.get("image_sha256") or "").strip()
+                if not sha:
+                    continue
+                if base is None:
+                    base = _face_images_dir(rt)
+                path = os.path.join(base, sha + ".jpg")
+                if os.path.exists(path):
+                    with open(path, "rb") as f:
+                        raw = f.read()
+                    if raw and len(raw) <= _FACE_IMG_MAX_BYTES:
+                        it["image_b64"] = base64.b64encode(raw).decode()
+    except Exception as exc:  # noqa: BLE001 - 内联失败不影响特征下发
+        print(f"[face_lib] 内联裁剪图失败: {exc}")
+    return res
 
 
 def _require_device_ready():
@@ -149,7 +212,9 @@ async def face_node_lib_get(request: Request):
         since = int(request.query_params.get("since") or 0)
     except (TypeError, ValueError):
         since = 0
-    res = await asyncio.to_thread(runtime(request).store.get_face_lib, since)
+    rt = runtime(request)
+    res = await asyncio.to_thread(rt.store.get_face_lib, since)
+    res = await asyncio.to_thread(_attach_face_images, rt, res)
     return ok(res)
 
 
@@ -182,9 +247,13 @@ async def face_node_lib_post(request: Request):
     sdk_version = (body.get("sdk_version") or "arcsoft_3.0_android").strip()
     node_id = (body.get("node_id") or "").strip()
     image_id = (body.get("image_id") or "").strip()
+    quality = body.get("quality")
+    _img = body.get("image_b64") or body.get("image") or ""
+    image_sha = (await asyncio.to_thread(_save_face_image, rt, _img)) if _img \
+        else (body.get("image_sha256") or "").strip()
     res = await asyncio.to_thread(
         rt.store.add_member_face_feature, member_id, face_feature, sdk_version,
-        node_id, image_id)
+        node_id, image_id, quality, image_sha)
     if res.get("action") == "rejected":
         return error(res.get("reason") or "特征被拒", 400)
     return ok({"message": "人脸特征已回写", "member_id": member_id,
@@ -251,7 +320,9 @@ async def face_lib_get(request: Request):
         since = int(request.query_params.get("since") or 0)
     except (TypeError, ValueError):
         since = 0
-    res = await asyncio.to_thread(runtime(request).store.get_face_lib, since)
+    rt = runtime(request)
+    res = await asyncio.to_thread(rt.store.get_face_lib, since)
+    res = await asyncio.to_thread(_attach_face_images, rt, res)
     return ok(res)
 
 
@@ -272,8 +343,13 @@ async def face_lib_post(request: Request):
         return error("需提供 member_id 或可识别的 name")
     sdk_version = (body.get("sdk_version") or "arcsoft_3.0_android").strip()
     node_id = (body.get("node_id") or "").strip()
+    quality = body.get("quality")
+    _img = body.get("image_b64") or body.get("image") or ""
+    image_sha = (await asyncio.to_thread(_save_face_image, rt, _img)) if _img \
+        else (body.get("image_sha256") or "").strip()
     res = await asyncio.to_thread(
-        rt.store.add_member_face_feature, member_id, face_feature, sdk_version, node_id)
+        rt.store.add_member_face_feature, member_id, face_feature, sdk_version, node_id,
+        "", quality, image_sha)
     if res.get("action") == "rejected":
         return error(res.get("reason") or "特征被拒", 400)
     return ok({"message": "人脸特征已回写", "member_id": member_id,
