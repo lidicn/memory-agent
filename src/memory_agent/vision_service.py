@@ -1377,6 +1377,8 @@ class VisionService:
         members = self.store.list_members() if self.store else []
         name_to_id = {m.get("name"): m.get("id") for m in members if m.get("name")}
         cooldown = float(getattr(cfg, "vision_face_presence_write_cooldown_s", 300) or 0)
+        skip_rooms = set(getattr(cfg, "vision_face_presence_skip_rooms", []) or [])
+        fetch_timeout = float(getattr(cfg, "vision_presence_fetch_timeout_s", 30.0) or 30.0)
         written = 0
         for cam in list(self.cameras):
             if not cam.get("enabled", True):
@@ -1385,6 +1387,8 @@ class VisionService:
             room = cam.get("room") or ""
             if not stream or not room:
                 continue
+            if room in skip_rooms:
+                continue  # T1：该房间改由订阅融合话题供数，MA 不再自拉 frame.jpeg
             if (getattr(cfg, "vision_face_presence_light_gate", True)
                     and cfg.vision_light_gate and cam.get("light_gate", True)):
                 try:
@@ -1395,7 +1399,7 @@ class VisionService:
                     print(f"[Vision] 人脸在场光线门槛 {room} 异常: {exc}")
                     continue
             try:
-                frame, _ms = self.fetch_frame(stream)
+                frame, _ms = self.fetch_frame(stream, timeout=fetch_timeout)
                 res = self.recognize_face(frame, room)
             except Exception as exc:  # noqa: BLE001 - 取帧/识别失败跳过该路
                 print(f"[Vision] 人脸在场取帧/识别 {room} 异常: {exc}")

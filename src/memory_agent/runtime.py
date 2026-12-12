@@ -306,6 +306,16 @@ class AppRuntime:
                 f"[MQTT] 实时推送已启用 → {self.config.tv_mqtt_host}:"
                 f"{self.config.tv_mqtt_port} 主题前缀 {self.config.ma_mqtt_topic_prefix}"
             )
+        # T2 电视端融合识别订阅（默认关；见交接单-MA-融合识别与多房间调度-20261212）
+        self._tv_fusion = None
+        try:
+            from .tv_fusion import TvFusionSubscriber
+            _fusion = TvFusionSubscriber(self.config, self.store)
+            if _fusion.enabled():
+                _fusion.start()
+                self._tv_fusion = _fusion
+        except Exception as exc:  # noqa: BLE001
+            print(f"[TvFusion] 初始化异常: {exc}")
         if getattr(self.config, "backup_enabled", False):
             self._backup_task = task_registry.create(
                 self._periodic_backup(), name="runtime.backup"
@@ -1054,6 +1064,11 @@ class AppRuntime:
             self.mqtt.close()
         except Exception as exc:  # noqa: BLE001
             print(f"[Runtime] 关闭 MQTT 客户端异常: {exc}")
+        if getattr(self, "_tv_fusion", None) is not None:
+            try:
+                self._tv_fusion.stop()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Runtime] 关闭融合订阅异常: {exc}")
         try:
             await self.vision.stop()
         except Exception as exc:

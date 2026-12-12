@@ -237,6 +237,11 @@ class Config:
     ma_mqtt_presence_interval: int = 60     # 在场快照推送间隔（秒，最小 15）
     ma_mqtt_reconnect_interval: int = 30    # broker 不可达时重试建连的退避间隔（秒）
     tv_mqtt_timeout_s: float = 3.0            # 连上后等 retained 消息的时间
+    # T2（交接单-MA-融合识别与多房间调度-20261212）：订阅电视端融合识别结果，归一化入库。
+    # 默认关；broker 订阅权限由端侧确认后再开。room 为融合结果归属房间，dedup_s 为 person+room 去重窗。
+    tv_fusion_enabled: bool = False
+    tv_fusion_room: str = "客厅"
+    tv_fusion_dedup_s: float = 10.0
 
     # ── 豆包管家对接（外部服务调用本服务的窄接口，见 docs/交接单_MA对接_成员档案与在场查询.md）──
     # Bearer 令牌：管家凭它读写成员档案 + 查在场。未配置则该通道关闭。
@@ -315,6 +320,10 @@ class Config:
     vision_face_presence_interval_s: int = 120   # 每轮间隔（秒）；三路串行取帧，米家关键帧 4~13s
     vision_face_presence_light_gate: bool = True  # 暗房不取帧（省 go2rtc 等待）
     vision_face_presence_write_cooldown_s: int = 300  # 同(房间,人)最短写入间隔，防刷屏
+    # T1（交接单-MA-融合识别与多房间调度-20261212）：停/降高频 frame.jpeg 拉帧，省 go2rtc ffmpeg。
+    # skip_rooms 命中的房间不再自拉帧（客厅改订阅融合话题后加 ["客厅"]）；timeout 为在场采集单次取帧超时。
+    vision_face_presence_skip_rooms: List[str] = field(default_factory=list)
+    vision_presence_fetch_timeout_s: float = 30.0
     # 巡检异常 MQTT 推送（Phase 2，默认关）：发现陌生人等异常时，向 MA 域名告警
     # 主题推送 {type, source, trace_id, room, alert_type, message, snapshot_url}。
     vision_alert_mqtt_enabled: bool = False
