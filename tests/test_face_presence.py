@@ -72,7 +72,7 @@ def test_face_presence_tick_writes_and_cools_down(tmp_path):
     v.face = object()
     v._face_presence_last = {}
     v.room_light_state = lambda room, cam: {"gate_on": True}
-    v.fetch_frame = lambda stream: (b"jpeg", 10)
+    v.fetch_frame = lambda stream, timeout=None: (b"jpeg", 10)
     v.recognize_face = lambda frame, room, min_conf=None: {
         "name": "P1", "confidence": 0.9, "node": "n1", "via": "arcface"}
 
@@ -97,7 +97,7 @@ def test_face_presence_tick_skips_disabled_and_no_hit(tmp_path):
     v.face = object()
     v._face_presence_last = {}
     v.room_light_state = lambda room, cam: {"gate_on": True}
-    v.fetch_frame = lambda stream: (b"jpeg", 10)
+    v.fetch_frame = lambda stream, timeout=None: (b"jpeg", 10)
     v.recognize_face = lambda frame, room, min_conf=None: None
     assert v._face_presence_tick() == 0  # 摄像头禁用
 
@@ -120,7 +120,7 @@ def test_face_presence_keeps_raw_score(tmp_path):
     v.face = object()
     v._face_presence_last = {}
     v.room_light_state = lambda room, cam: {"gate_on": True}
-    v.fetch_frame = lambda stream: (b"jpeg", 10)
+    v.fetch_frame = lambda stream, timeout=None: (b"jpeg", 10)
     v.recognize_face = lambda frame, room, min_conf=None: {
         "name": "P1", "confidence": 0.9, "node": "n", "via": "arcface",
         "raw_score": 0.55, "candidate": "P1"}
@@ -129,3 +129,37 @@ def test_face_presence_keeps_raw_score(tmp_path):
     p = ev["persons"][0]
     assert p.get("raw_score") == 0.55
     assert p.get("candidate") == "P1"
+
+
+def test_face_presence_skip_rooms_and_timeout(tmp_path):
+    """T1：命中 skip_rooms 的房间不取帧；其余路取帧时按配置超时透传。"""
+    from memory_agent.vision_service import VisionService
+
+    st = _store(tmp_path)
+    st.create_member("P1")
+    cfg = Config()
+    cfg.vision_face_presence_skip_rooms = ["跳过房"]
+    cfg.vision_presence_fetch_timeout_s = 8.0
+    cfg.vision_cameras = [
+        {"room": "跳过房", "stream": "s0", "enabled": True, "light_gate": False},
+        {"room": "房B", "stream": "s1", "enabled": True, "light_gate": False},
+    ]
+    v = object.__new__(VisionService)
+    v.config = cfg
+    v.store = st
+    v.face = object()
+    v._face_presence_last = {}
+    v.room_light_state = lambda room, cam: {"gate_on": True}
+    seen = []
+
+    def _ff(stream, timeout=None):
+        seen.append((stream, timeout))
+        return (b"jpeg", 10)
+
+    v.fetch_frame = _ff
+    v.recognize_face = lambda frame, room, min_conf=None: {
+        "name": "P1", "confidence": 0.9, "node": "n", "via": "arcface"}
+
+    assert v._face_presence_tick() == 1          # 只 房B 写入
+    assert [s for s, _t in seen] == ["s1"]        # 跳过房 完全没取帧
+    assert seen[0][1] == 8.0                       # 超时按配置透传
